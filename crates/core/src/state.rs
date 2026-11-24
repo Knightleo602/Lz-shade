@@ -10,16 +10,37 @@ use serde::{Deserialize, Serialize};
 use crate::paths;
 
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct State {
     /// The game folder lzshade installed into.
     pub game_dir: Option<PathBuf>,
     pub reshade_version: Option<String>,
     pub gposingway_version: Option<String>,
+    /// Whether lzshade put the native d3dcompiler_47.dll into the prefix, as
+    /// opposed to finding one already there.
+    pub d3dcompiler_installed: bool,
     /// Where Wine's original d3dcompiler_47.dll was backed up, for uninstall.
     pub d3dcompiler_backup: Option<PathBuf>,
 }
 
 impl State {
+    /// Whether lzshade installed the native d3dcompiler_47.dll. State files
+    /// from before `d3dcompiler_installed` existed only recorded the backup.
+    pub fn owns_d3dcompiler(&self) -> bool {
+        self.d3dcompiler_installed || self.d3dcompiler_backup.is_some()
+    }
+
+    /// Deletes the state file, as after an uninstall.
+    pub fn remove() -> Result<()> {
+        let path = paths::state_file()?;
+        match fs::remove_file(&path) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                Err(err).with_context(|| format!("removing {}", path.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Loads the state file, or an empty state if lzshade hasn't installed anything.
     pub fn load() -> Result<Self> {
         let path = paths::state_file()?;

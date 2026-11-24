@@ -24,6 +24,34 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Deletes a file, folder or symlink. A symlink is removed itself; what it
+/// points to is never touched.
+pub fn remove_path(path: &Path) -> Result<()> {
+    let meta = path
+        .symlink_metadata()
+        .with_context(|| format!("reading {}", path.display()))?;
+    if meta.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+    .with_context(|| format!("removing {}", path.display()))
+}
+
+/// Total size of the files under `path`, not following symlinks. Unreadable
+/// entries count as zero.
+pub fn dir_size(path: &Path) -> u64 {
+    let Ok(meta) = path.symlink_metadata() else {
+        return 0;
+    };
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    fs::read_dir(path)
+        .map(|entries| entries.flatten().map(|entry| dir_size(&entry.path())).sum())
+        .unwrap_or(0)
+}
+
 /// Moves whichever of `names` exist in `dir` into a new timestamped folder
 /// under `dir/.lzshade-backup`, then deletes all but the newest few backups.
 /// Returns the new backup folder, or `None` if there was nothing to move.

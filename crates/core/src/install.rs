@@ -51,11 +51,11 @@ pub fn run(install: &FfxivInstall, options: &Options, reporter: &dyn Reporter) -
 
     reporter.step("Checking d3dcompiler_47.dll in the Wine prefix");
     let d3dcompiler = d3dcompiler::install(install, reporter)?;
-    if let d3dcompiler::Outcome::Installed {
-        backup: Some(backup),
-    } = &d3dcompiler
-    {
-        state.d3dcompiler_backup = Some(backup.clone());
+    if let d3dcompiler::Outcome::Installed { backup } = &d3dcompiler {
+        state.d3dcompiler_installed = true;
+        if backup.is_some() {
+            state.d3dcompiler_backup = backup.clone();
+        }
         state.save()?;
     }
 

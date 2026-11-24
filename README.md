@@ -9,9 +9,25 @@ to date. Later phases add an in-game UI through a Dalamud plugin.
 
 ## Status
 
-`lzshade status` and `lzshade install` work. Running `install` again only
-replaces what's out of date, so it doubles as an update for now. `update` and
-`uninstall` don't exist yet.
+`lzshade status`, `install` and `uninstall` work. Running `install` again only
+replaces what's out of date, so it doubles as an update until `update` exists.
+
+## Uninstalling
+
+`lzshade uninstall` moves ReShade's files (`dxgi.dll`, `reshade-shaders`,
+`reshade-presets`, `ReShade.ini`, `ReShadePreset.ini`, `ReShade.log`) into
+`game/.lzshade-backup/` and puts Wine's own `d3dcompiler_47.dll` back. It only
+touches the game folder lzshade installed into, leaves a `dxgi.dll` that isn't
+ReShade alone, and leaves a native d3dcompiler it didn't install alone.
+Screenshots are never touched.
+
+`lzshade uninstall --purge` deletes those files instead, plus every backup,
+lzshade's downloads and state, and ReShade's compiled-shader cache in the
+prefix. It lists everything and asks first; `--yes` skips the question.
+
+Set `LZSHADE_DATA_DIR` to use a different data folder, for example to try
+things out against a fake game folder (`--game-path`, `--prefix`) without
+touching the real state.
 
 ## Build
 
