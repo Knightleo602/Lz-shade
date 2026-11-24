@@ -1,17 +1,19 @@
 use std::cell::Cell;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
-use lzshade_core::d3dcompiler;
+use lzshade_core::d3dcompiler::{self, Removal};
 use lzshade_core::game::{self, Source};
 use lzshade_core::install::{self, Summary};
 use lzshade_core::report::{Reporter, Unit};
 use lzshade_core::reshade::{self, Installed};
 use lzshade_core::status::{self, Status};
+use lzshade_core::uninstall::{self, Summary as UninstallSummary};
 use lzshade_core::wine::DllKind;
+use lzshade_core::{fsutil, paths};
 
 /// Lazy ReShade and shader manager for FFXIV on Linux.
 #[derive(Parser)]
@@ -49,8 +51,20 @@ enum Command {
     },
     /// Update everything and repair anything Wine reset (not implemented yet)
     Update,
-    /// Remove everything lzshade installed (not implemented yet)
-    Uninstall,
+    /// Take out what lzshade installed and put Wine's d3dcompiler_47 back
+    ///
+    /// ReShade's files are moved to the game folder's .lzshade-backup folder.
+    /// Screenshots are never touched.
+    Uninstall {
+        /// Delete instead of backing up, and also delete every backup,
+        /// lzshade's downloads and ReShade's shader cache
+        #[arg(long)]
+        purge: bool,
+
+        /// Don't ask before deleting
+        #[arg(long, short)]
+        yes: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -81,11 +95,104 @@ fn main() -> Result<()> {
             let summary = install::run(&install, &options, &TermReporter::new())?;
             print_summary(&summary, &install.game_dir());
         }
-        Command::Update | Command::Uninstall => {
-            bail!("not implemented yet; see the roadmap in README.md")
+        Command::Uninstall { purge, yes } => {
+            let install = game::detect(&overrides)?;
+            let options = uninstall::Options { purge };
+            let plan = uninstall::plan(&install, &options)?;
+            if plan.is_empty() {
+                println!(
+                    "lzshade hasn't installed anything in {}; nothing to do.",
+                    install.game_dir().display()
+                );
+                return Ok(());
+            }
+            if purge && !yes {
+                println!("This permanently deletes:");
+                for path in plan.game_files.iter().chain(&plan.purge_dirs) {
+                    println!("  {}", path.display());
+                }
+                if !confirm("Continue?")? {
+                    println!("Nothing was deleted.");
+                    return Ok(());
+                }
+            }
+            let summary = uninstall::run(&install, &plan, &options, &TermReporter::new())?;
+            print_uninstall_summary(&summary, &plan, &install.game_dir());
+        }
+        Command::Update => {
+            bail!("not implemented yet; running `lzshade install` again updates for now")
         }
     }
     Ok(())
+}
+
+/// Asks a yes/no question on the terminal; anything but yes means no.
+fn confirm(question: &str) -> Result<bool> {
+    if !io::stdin().is_terminal() {
+        bail!("not asking for confirmation without a terminal; pass --yes to go ahead");
+    }
+    print!("{question} [y/N] ");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn print_uninstall_summary(summary: &UninstallSummary, plan: &uninstall::Plan, game_dir: &Path) {
+    println!();
+    println!("Done.");
+    let names: Vec<String> = plan
+        .game_files
+        .iter()
+        .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+        .collect();
+    // Without an install record (a purge after an earlier uninstall), only
+    // the purged folders are worth reporting.
+    if plan.installed_here {
+        let game_files = match (&summary.moved_to, names.is_empty()) {
+            (_, true) => "none to remove".to_owned(),
+            (Some(backup), false) => {
+                format!("moved {} to {}", names.join(", "), backup.display())
+            }
+            (None, false) => format!("deleted {}", names.join(", ")),
+        };
+        row("game files", &game_files);
+        if plan.foreign_dxgi {
+            row("dxgi.dll", "left alone: it isn't ReShade");
+        }
+        row(
+            "d3dcompiler_47",
+            match summary.d3dcompiler {
+                Removal::RestoredWine => "Wine's copy restored",
+                Removal::Removed => "lzshade's copy removed",
+                Removal::LeftAlone => "left as it is (lzshade didn't install it)",
+                Removal::BackupMissing => "left as it is: the backup of Wine's copy is missing",
+            },
+        );
+    }
+    for dir in &plan.purge_dirs {
+        row("deleted", &dir.display().to_string());
+    }
+
+    if game_dir.join("gposingway-screenshots").is_dir() {
+        println!();
+        println!("Screenshots in gposingway-screenshots were left in the game folder.");
+    }
+    if !plan.purge_dirs.is_empty() {
+        return;
+    }
+    let backups = fsutil::dir_size(&game_dir.join(fsutil::BACKUP_DIR));
+    let data = paths::data_dir().map_or(0, |dir| fsutil::dir_size(&dir));
+    if backups + data > 0 {
+        println!();
+        println!(
+            "Backups and lzshade's downloads still take {}; `lzshade uninstall --purge` deletes them.",
+            megabytes(backups + data)
+        );
+    }
 }
 
 /// Prints steps to stdout and a single redrawn progress line to stderr.
@@ -149,7 +256,7 @@ fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_000_000.0)
 }
 
-fn print_summary(summary: &Summary, game_dir: &std::path::Path) {
+fn print_summary(summary: &Summary, game_dir: &Path) {
     println!();
     println!("Done.");
     row(

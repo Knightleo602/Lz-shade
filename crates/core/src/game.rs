@@ -97,30 +97,44 @@ pub fn detect(overrides: &Overrides) -> Result<FfxivInstall> {
     })
 }
 
-/// Whether the game is running, judged by any process with
-/// `ffxiv_dx11.exe` in its command line.
+/// Whether the game is running.
+///
+/// Wine names each process after its exe and makes `argv[0]` the Windows
+/// path, so the game shows up as `ffxiv_dx11.exe` in either. Only those two
+/// are checked: a shell or editor that merely mentions the name in its
+/// arguments doesn't count.
 pub fn is_running() -> bool {
     let Ok(entries) = fs::read_dir("/proc") else {
         return false;
     };
-    let own_pid = std::process::id().to_string();
     entries.flatten().any(|entry| {
         let name = entry.file_name();
-        let Some(pid) = name.to_str() else {
-            return false;
-        };
-        if pid == own_pid || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        if !name
+            .to_str()
+            .is_some_and(|pid| pid.bytes().all(|b| b.is_ascii_digit()))
+        {
             return false;
         }
-        fs::read(entry.path().join("cmdline")).is_ok_and(|cmdline| {
-            cmdline
-                .windows(GAME_EXE.len())
-                .any(|window| window.eq_ignore_ascii_case(GAME_EXE.as_bytes()))
-        })
+        let comm = fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+        let cmdline = fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        is_game_process(&comm, &cmdline)
     })
 }
 
 const GAME_EXE: &str = "ffxiv_dx11.exe";
+
+/// Checks a process's `/proc/<pid>/comm` and `/proc/<pid>/cmdline`.
+fn is_game_process(comm: &str, cmdline: &[u8]) -> bool {
+    if comm.trim_end().eq_ignore_ascii_case(GAME_EXE) {
+        return true;
+    }
+    let argv0 = cmdline.split(|&b| b == 0).next().unwrap_or_default();
+    let file_name = argv0
+        .rsplit(|&b| b == b'\\' || b == b'/')
+        .next()
+        .unwrap_or_default();
+    file_name.eq_ignore_ascii_case(GAME_EXE.as_bytes())
+}
 
 /// XIVLauncher.Core config folders to try, in order.
 fn xlcore_dirs() -> Vec<(Source, PathBuf)> {
@@ -157,6 +171,27 @@ fn parse_launcher_ini(text: &str) -> HashMap<&str, &str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spots_the_game_process() {
+        // How Wine presents the game.
+        assert!(is_game_process("ffxiv_dx11.exe\n", b""));
+        assert!(is_game_process(
+            "",
+            b"C:\\Program Files\\FFXIV\\game\\ffxiv_dx11.exe\0DEV.TestSID=x\0"
+        ));
+        assert!(is_game_process("", b"/mnt/games/game/FFXIV_DX11.EXE\0"));
+        // Things that only mention it.
+        assert!(!is_game_process(
+            "zsh\n",
+            b"/usr/bin/zsh\0-c\0touch game/ffxiv_dx11.exe\0"
+        ));
+        assert!(!is_game_process(
+            "start.exe\n",
+            b"start.exe\0/exec\0ffxiv_dx11.exe\0"
+        ));
+        assert!(!is_game_process("", b""));
+    }
 
     #[test]
     fn parses_launcher_ini() {

@@ -7,7 +7,7 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
@@ -68,6 +68,51 @@ pub fn install(install: &FfxivInstall, reporter: &dyn Reporter) -> Result<Outcom
     };
     fsutil::write_atomic(&target, &dll)?;
     Ok(Outcome::Installed { backup })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Removal {
+    /// Wine's own copy is back in place.
+    RestoredWine,
+    /// There was no DLL before lzshade, so lzshade's copy was deleted.
+    Removed,
+    /// Left as it is: lzshade didn't install it, or something has replaced it since.
+    LeftAlone,
+    /// Left as it is because the backup of Wine's copy has gone missing.
+    BackupMissing,
+}
+
+/// Undoes [`install`]: puts Wine's copy back, or removes lzshade's if the
+/// prefix had none. Only acts when `owned` (lzshade installed it) and the
+/// file is still exactly lzshade's DLL.
+pub fn uninstall(install: &FfxivInstall, owned: bool, backup: Option<&Path>) -> Result<Removal> {
+    if !owned {
+        return Ok(Removal::LeftAlone);
+    }
+    let target = install.system32().join(DLL_NAME);
+    let bytes = match fs::read(&target) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Removal::LeftAlone),
+        Err(err) => return Err(err).with_context(|| format!("reading {}", target.display())),
+    };
+    if download::sha256_bytes(&bytes) != DLL_SHA256 {
+        return Ok(Removal::LeftAlone);
+    }
+
+    match backup {
+        Some(backup) if backup.is_file() => {
+            let original =
+                fs::read(backup).with_context(|| format!("reading {}", backup.display()))?;
+            fsutil::write_atomic(&target, &original)?;
+            fs::remove_file(backup).with_context(|| format!("removing {}", backup.display()))?;
+            Ok(Removal::RestoredWine)
+        }
+        Some(_) => Ok(Removal::BackupMissing),
+        None => {
+            fs::remove_file(&target).with_context(|| format!("removing {}", target.display()))?;
+            Ok(Removal::Removed)
+        }
+    }
 }
 
 /// The DLL from lzshade's cache, downloading and checking it first if needed.

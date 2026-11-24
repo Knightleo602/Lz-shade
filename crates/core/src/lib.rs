@@ -17,4 +17,5 @@ pub mod report;
 pub mod reshade;
 pub mod state;
 pub mod status;
+pub mod uninstall;
 pub mod wine;
