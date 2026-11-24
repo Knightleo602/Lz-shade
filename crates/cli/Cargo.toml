@@ -1,0 +1,16 @@
+[package]
+name = "lzshade-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "lzshade"
+path = "src/main.rs"
+
+[dependencies]
+lzshade-core = { path = "../core" }
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
