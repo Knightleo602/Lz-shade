@@ -1,0 +1,112 @@
+//! The native `d3dcompiler_47.dll` ReShade needs to compile shaders on D3D11.
+//!
+//! Following the XIVLauncher developers' advice, the native DLL goes into the
+//! prefix's system32 rather than the game folder, and `WINEDLLOVERRIDES` is
+//! left alone. Wine may put its own copy back when XIVLauncher updates it, so
+//! this has to be checked on every update, not just at install.
+
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+
+use crate::download;
+use crate::fsutil;
+use crate::game::FfxivInstall;
+use crate::paths;
+use crate::report::Reporter;
+use crate::wine::{self, DllKind};
+
+pub const DLL_NAME: &str = "d3dcompiler_47.dll";
+
+/// Microsoft's DLL, as shipped inside Firefox 62.0.3.
+///
+/// winetricks and reshade-linux.sh take it from the Firefox installer, which
+/// needs 7z to unpack. Mozilla's plain zip of the same build holds a
+/// byte-identical copy (checked against the installer winetricks verifies),
+/// so lzshade uses the zip and pins both hashes.
+pub const FIREFOX_ZIP_URL: &str = "https://archive.mozilla.org/pub/firefox/candidates/62.0.3-candidates/build1/win64/en-US/firefox-62.0.3.zip";
+pub const FIREFOX_ZIP_SHA256: &str =
+    "95f8e42880f3015ee3214275adf3ed1395506a4dc32dc3beb2a11c6158d18090";
+const DLL_IN_ZIP: &str = "firefox/d3dcompiler_47.dll";
+pub const DLL_SHA256: &str = "0427b16ffb7d2f6f2d611cc9f0520f42c70bcbfbdc2fc0d47e8735fd1c79a308";
+
+/// What's in the prefix's system32 right now. Anything but `Native` needs fixing.
+pub fn status(install: &FfxivInstall) -> io::Result<DllKind> {
+    wine::dll_kind(&install.system32().join(DLL_NAME))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// A native DLL was already there, so it was left alone.
+    AlreadyNative,
+    /// Installed the native DLL. `backup` holds Wine's copy, if there was one.
+    Installed { backup: Option<PathBuf> },
+}
+
+/// Puts the native DLL into the prefix's system32, unless a native one is
+/// already there.
+pub fn install(install: &FfxivInstall, reporter: &dyn Reporter) -> Result<Outcome> {
+    let system32 = install.system32();
+    if !system32.is_dir() {
+        bail!(
+            "{} doesn't exist; start the game once through XIVLauncher so it creates the Wine prefix",
+            system32.display()
+        );
+    }
+    let target = system32.join(DLL_NAME);
+    let kind = wine::dll_kind(&target).with_context(|| format!("reading {}", target.display()))?;
+    if kind == DllKind::Native {
+        return Ok(Outcome::AlreadyNative);
+    }
+
+    let dll = verified_dll(reporter)?;
+    let backup = match kind {
+        DllKind::Missing => None,
+        _ => Some(back_up_wine_copy(&target)?),
+    };
+    fsutil::write_atomic(&target, &dll)?;
+    Ok(Outcome::Installed { backup })
+}
+
+/// The DLL from lzshade's cache, downloading and checking it first if needed.
+fn verified_dll(reporter: &dyn Reporter) -> Result<Vec<u8>> {
+    let cache = paths::cache_dir()?;
+    let cached = cache.join(DLL_NAME);
+    if let Ok(bytes) = fs::read(&cached)
+        && download::sha256_bytes(&bytes) == DLL_SHA256
+    {
+        return Ok(bytes);
+    }
+
+    reporter.step("Downloading d3dcompiler_47.dll (inside Firefox 62.0.3, 59 MB)");
+    let zip = cache.join("firefox-62.0.3.zip");
+    download::download_file(FIREFOX_ZIP_URL, &zip, reporter)?;
+    let actual = download::sha256_file(&zip)?;
+    if actual != FIREFOX_ZIP_SHA256 {
+        let _ = fs::remove_file(&zip);
+        bail!("the Firefox download has the wrong checksum ({actual}), so it wasn't used");
+    }
+    let bytes = crate::archive::read_entry(&zip, DLL_IN_ZIP)?;
+    if download::sha256_bytes(&bytes) != DLL_SHA256 {
+        bail!("{DLL_IN_ZIP} in the Firefox zip has the wrong checksum");
+    }
+    fsutil::write_atomic(&cached, &bytes)?;
+    // Only the DLL is needed; don't keep 59 MB of Firefox around.
+    fs::remove_file(&zip).with_context(|| format!("removing {}", zip.display()))?;
+    Ok(bytes)
+}
+
+/// Saves Wine's own copy once. Later runs keep that first backup, since by
+/// then system32 may hold lzshade's native copy.
+fn back_up_wine_copy(target: &std::path::Path) -> Result<PathBuf> {
+    let dir = paths::backup_dir()?;
+    let backup = dir.join(format!("{DLL_NAME}.wine"));
+    if !backup.exists() {
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        fs::copy(target, &backup)
+            .with_context(|| format!("backing up {} to {}", target.display(), backup.display()))?;
+    }
+    Ok(backup)
+}
