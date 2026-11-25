@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
@@ -14,10 +15,33 @@ const USER_AGENT: &str = concat!("lzshade/", env!("CARGO_PKG_VERSION"));
 /// Small text responses, such as a release's JSON file.
 const TEXT_LIMIT: u64 = 10 * 1024 * 1024;
 
+/// Version checks run as the game starts, so a dead connection has to give
+/// up quickly instead of holding the game up.
+const TEXT_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// An HTTP client. `total` caps the whole request, body included.
+fn agent(total: Option<Duration>) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .user_agent(USER_AGENT)
+        .timeout_global(total)
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_recv_response(Some(RESPONSE_TIMEOUT))
+        .build()
+        .into()
+}
+
 /// Fetches a small text resource.
 pub fn get_text(url: &str) -> Result<String> {
-    let mut response = ureq::get(url)
-        .header("User-Agent", USER_AGENT)
+    get_text_as(url, "*/*")
+}
+
+/// Fetches a small text resource, asking for the `accept` media type.
+pub fn get_text_as(url: &str, accept: &str) -> Result<String> {
+    let mut response = agent(Some(TEXT_TIMEOUT))
+        .get(url)
+        .header("Accept", accept)
         .call()
         .with_context(|| format!("fetching {url}"))?;
     response
@@ -33,8 +57,8 @@ pub fn get_text(url: &str) -> Result<String> {
 /// The data goes to `dest.part` first and is renamed when complete, so a
 /// cut-off download never looks finished.
 pub fn download_file(url: &str, dest: &Path, reporter: &dyn Reporter) -> Result<()> {
-    let mut response = ureq::get(url)
-        .header("User-Agent", USER_AGENT)
+    let mut response = agent(None)
+        .get(url)
         .call()
         .with_context(|| format!("downloading {url}"))?;
     let total = response.body().content_length();

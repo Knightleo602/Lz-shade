@@ -13,12 +13,14 @@ use crate::game::{self, FfxivInstall};
 use crate::report::Reporter;
 use crate::reshade::{self, Installed};
 use crate::state::State;
-use crate::{fsutil, paths};
+use crate::{addon, fsutil, paths, repos};
 
 /// ReShade's files in the game folder, including ones ReShade writes itself.
 /// Screenshots are deliberately not here.
-const GAME_FILES: [&str; 6] = [
+const GAME_FILES: [&str; 8] = [
     reshade::DLL_NAME,
+    addon::FILE_NAME,
+    repos::DIR,
     "reshade-shaders",
     "reshade-presets",
     "ReShade.ini",
@@ -56,7 +58,10 @@ impl Plan {
 pub fn plan(install: &FfxivInstall, options: &Options) -> Result<Plan> {
     let game_dir = install.game_dir();
     let state = State::load()?;
-    let installed_here = state.game_dir.as_deref() == Some(game_dir.as_path());
+    let installed_here = state
+        .game_dir
+        .as_deref()
+        .is_some_and(|dir| fsutil::same_path(dir, &game_dir));
 
     let mut game_files = Vec::new();
     let mut foreign_dxgi = false;
@@ -75,6 +80,11 @@ pub fn plan(install: &FfxivInstall, options: &Options) -> Result<Plan> {
                 continue;
             }
             game_files.push(path);
+        }
+        // Left behind only by an update that was cut short.
+        let staging = game_dir.join(fsutil::STAGING_DIR);
+        if staging.symlink_metadata().is_ok() {
+            game_files.push(staging);
         }
     }
 

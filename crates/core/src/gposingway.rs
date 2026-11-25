@@ -29,18 +29,11 @@ pub fn fetch_definitions() -> Result<Definitions> {
 /// cached packages are deleted once the new one is in place.
 pub fn fetch_package(defs: &Definitions, reporter: &dyn Reporter) -> Result<PathBuf> {
     let version = &defs.version;
-    if version.is_empty()
-        || !version
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-    {
-        bail!("gposingway's version {version:?} isn't usable as a file name");
-    }
-    let cache = paths::cache_dir()?;
-    let zip = cache.join(format!("gposingway-{version}.zip"));
-    if zip.is_file() && archive::open(&zip).is_ok() {
+    let zip = package_path(defs)?;
+    if is_package_cached(defs) {
         return Ok(zip);
     }
+    let cache = paths::cache_dir()?;
 
     reporter.step(&format!("Downloading gposingway {version} (about 485 MB)"));
     download::download_file(&defs.package_url, &zip, reporter)?;
@@ -57,6 +50,23 @@ pub fn fetch_package(defs: &Definitions, reporter: &dyn Reporter) -> Result<Path
         }
     }
     Ok(zip)
+}
+
+/// Whether [`fetch_package`] would find the package without downloading.
+pub fn is_package_cached(defs: &Definitions) -> bool {
+    package_path(defs).is_ok_and(|zip| zip.is_file() && archive::open(&zip).is_ok())
+}
+
+fn package_path(defs: &Definitions) -> Result<PathBuf> {
+    let version = &defs.version;
+    if version.is_empty()
+        || !version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        bail!("gposingway's version {version:?} isn't usable as a file name");
+    }
+    Ok(paths::cache_dir()?.join(format!("gposingway-{version}.zip")))
 }
 
 /// Extracts the shader and preset folders into the game folder and removes

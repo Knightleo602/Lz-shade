@@ -1,0 +1,730 @@
+// lzshade's ReShade add-on: updates lzshade, the shaders and ReShade as the
+// game starts, before ReShade loads any shaders.
+//
+// ReShade loads this from the game folder whichever launcher started the
+// game, as the game creates its Direct3D device. If `[LZSHADE] AutoUpdate` in
+// ReShade.ini is on, it starts the native Linux lzshade named by
+// `[LZSHADE] Command` (Wine can start Linux programs) in the background.
+//
+// ReShade loads shaders on the first frame after it sets up its effect
+// runtime, which it announces with init_effect_runtime. The add-on holds that
+// call until lzshade is done, so nothing reads the shader folders while
+// lzshade replaces them and the shaders ReShade loads are the updated ones.
+// The game draws nothing meanwhile, so a small window of the add-on's own
+// shows the progress; the result shows in the corner of the game afterwards.
+// A check that takes too long (a slow network) stops holding the game, and
+// lzshade then leaves installing to the next start.
+//
+// lzshade talks to the add-on over a loopback socket rather than a pipe: Wine
+// gives a Linux program started from a process without a console, like the
+// game, /dev/null for stdin and stdout. The socket closing says lzshade is done.
+//
+// Built by crates/core/build.rs with mingw-w64 and embedded in lzshade.
+
+// First: winsock2.h has to come before windows.h, and ReShade's headers use
+// __uuidof, which mingw declares in windows.h.
+#include <winsock2.h>
+#include <windows.h>
+
+#define ImTextureID ImU64
+#include <imgui.h>
+#include <reshade.hpp>
+
+#include <atomic>
+#include <string>
+
+// ReShade reads these exports for the Add-ons tab.
+extern "C"
+{
+	__declspec(dllexport) const char *NAME = "lzshade";
+	__declspec(dllexport) const char *DESCRIPTION =
+		"Updates ReShade and the shaders through lzshade each time the game starts.";
+}
+
+namespace
+{
+	constexpr const char *SECTION = "LZSHADE";
+	// Lines lzshade sends for the add-on rather than for people.
+	constexpr const char *CONTROL = "@lzshade:";
+
+	// How long lzshade has to connect back before it's taken as not running.
+	constexpr long CONNECT_LIMIT_S = 15;
+	// How long after the add-on loads the game is held for lzshade's check;
+	// past that ReShade carries on and anything new goes in at the next start.
+	constexpr ULONGLONG CHECK_LIMIT_MS = 10 * 1000;
+	// How long the game is held while lzshade installs. Everything comes out
+	// of lzshade's cache, so this takes seconds; it's only a backstop.
+	constexpr ULONGLONG INSTALL_LIMIT_MS = 5 * 60 * 1000;
+	// A check that takes longer than this gets the progress window too.
+	constexpr ULONGLONG SLOW_CHECK_MS = 1000;
+	// How long a finished update's result stays in the corner of the game.
+	constexpr ULONGLONG RESULT_SHOWN_MS = 8 * 1000;
+	constexpr ULONGLONG ERROR_SHOWN_MS = 15 * 1000;
+
+	HMODULE g_module = nullptr;
+	bool g_auto_update = true;
+
+	// Where the update is. The worker moves it from checking to installing
+	// when lzshade asks to change files; the render thread moves it from
+	// checking to released when it stops waiting. Whichever comes first wins,
+	// so lzshade never changes files ReShade may be loading.
+	enum class phase : int
+	{
+		checking,
+		installing,
+		released,
+	};
+	std::atomic<phase> g_phase = phase::checking;
+	// Set once the worker is done, lzshade's work and all.
+	HANDLE g_finished = nullptr;
+	ULONGLONG g_started = 0;
+	// Whether ReShade's first shader load has been held already.
+	std::atomic<bool> g_held = false;
+
+	// What the windows and the Add-ons tab show; written by the worker.
+	SRWLOCK g_ui_lock = SRWLOCK_INIT;
+	std::string g_status = "Not run yet.";
+	// The progress window, while the game is held.
+	std::string g_progress_title = "lzshade";
+	std::string g_progress_detail = "Checking for updates...";
+	// 0 to 1, or below 0 for a bar that just moves.
+	float g_progress = -1.0f;
+	// The result in the corner of the game. Its time on screen starts at
+	// the first frame that shows it.
+	std::string g_result_title, g_result_text;
+	ULONGLONG g_result_shown_ms = 0;
+	ULONGLONG g_result_until = 0;
+
+	struct progress_state
+	{
+		std::string title, detail;
+		float progress;
+	};
+
+	void set_status(const std::string &status)
+	{
+		AcquireSRWLockExclusive(&g_ui_lock);
+		g_status = status;
+		ReleaseSRWLockExclusive(&g_ui_lock);
+	}
+
+	std::string get_status()
+	{
+		AcquireSRWLockShared(&g_ui_lock);
+		std::string status = g_status;
+		ReleaseSRWLockShared(&g_ui_lock);
+		return status;
+	}
+
+	void set_progress(const std::string &title, const std::string &detail)
+	{
+		AcquireSRWLockExclusive(&g_ui_lock);
+		g_progress_title = title;
+		g_progress_detail = detail;
+		g_progress = -1.0f;
+		ReleaseSRWLockExclusive(&g_ui_lock);
+	}
+
+	void set_progress_detail(const std::string &detail)
+	{
+		AcquireSRWLockExclusive(&g_ui_lock);
+		g_progress_detail = detail;
+		g_progress = -1.0f;
+		ReleaseSRWLockExclusive(&g_ui_lock);
+	}
+
+	void set_progress_value(float progress)
+	{
+		AcquireSRWLockExclusive(&g_ui_lock);
+		g_progress = progress;
+		ReleaseSRWLockExclusive(&g_ui_lock);
+	}
+
+	progress_state get_progress()
+	{
+		AcquireSRWLockShared(&g_ui_lock);
+		progress_state state = { g_progress_title, g_progress_detail, g_progress };
+		ReleaseSRWLockShared(&g_ui_lock);
+		return state;
+	}
+
+	void show_result(const std::string &title, const std::string &text, ULONGLONG shown_ms)
+	{
+		AcquireSRWLockExclusive(&g_ui_lock);
+		g_result_title = title;
+		g_result_text = text;
+		g_result_shown_ms = shown_ms;
+		g_result_until = 0;
+		ReleaseSRWLockExclusive(&g_ui_lock);
+	}
+
+	// The result to draw this frame, if any; starts its time on screen.
+	bool take_result(std::string &title, std::string &text)
+	{
+		AcquireSRWLockExclusive(&g_ui_lock);
+		const ULONGLONG now = GetTickCount64();
+		if (g_result_shown_ms != 0 && g_result_until == 0)
+			g_result_until = now + g_result_shown_ms;
+		const bool visible = now < g_result_until;
+		if (visible)
+		{
+			title = g_result_title;
+			text = g_result_text;
+		}
+		ReleaseSRWLockExclusive(&g_ui_lock);
+		return visible;
+	}
+
+	bool starts_with(const std::string &text, const char *prefix)
+	{
+		return text.rfind(prefix, 0) == 0;
+	}
+
+	void log(reshade::log::level level, const std::string &message)
+	{
+		reshade::log::message(level, ("lzshade: " + message).c_str());
+	}
+
+	std::wstring widen(const std::string &text)
+	{
+		if (text.empty())
+			return {};
+		const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+		std::wstring wide(size, L'\0');
+		MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(), size);
+		return wide;
+	}
+
+	// Wine's exports for converting between Windows and Linux paths. They
+	// return memory from the process heap.
+	using unix_name_fn = char *(__cdecl *)(const WCHAR *);
+	using dos_name_fn = WCHAR *(__cdecl *)(const char *);
+
+	std::string to_unix(unix_name_fn convert, const std::wstring &path)
+	{
+		char *name = convert(path.c_str());
+		if (name == nullptr)
+			return {};
+		std::string result = name;
+		HeapFree(GetProcessHeap(), 0, name);
+		return result;
+	}
+
+	std::wstring to_dos(dos_name_fn convert, const std::string &path)
+	{
+		WCHAR *name = convert(path.c_str());
+		if (name == nullptr)
+			return {};
+		std::wstring result = name;
+		HeapFree(GetProcessHeap(), 0, name);
+		return result;
+	}
+
+	void strip_suffix(std::string &text, const std::string &suffix)
+	{
+		if (text.size() >= suffix.size() && text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0)
+			text.erase(text.size() - suffix.size());
+	}
+
+	// The game folder, as a Linux path.
+	std::string game_dir(unix_name_fn convert)
+	{
+		WCHAR path[MAX_PATH * 4] = {};
+		const DWORD length = GetModuleFileNameW(g_module, path, ARRAYSIZE(path));
+		if (length == 0 || length >= ARRAYSIZE(path))
+			return {};
+		std::wstring dir = path;
+		dir.erase(dir.find_last_of(L"\\/"));
+		return to_unix(convert, dir);
+	}
+
+	// The Wine prefix the game runs in, worked out from where C: points.
+	std::string prefix(unix_name_fn convert)
+	{
+		std::string drive_c = to_unix(convert, L"C:\\");
+		while (!drive_c.empty() && drive_c.back() == '/')
+			drive_c.pop_back();
+		strip_suffix(drive_c, "/dosdevices/c:");
+		strip_suffix(drive_c, "/drive_c");
+		return drive_c;
+	}
+
+	std::wstring quote(const std::wstring &arg)
+	{
+		return L"\"" + arg + L"\"";
+	}
+
+	// Handles one line from lzshade. Returns false for control lines.
+	bool handle_line(SOCKET connection, const std::string &line)
+	{
+		if (!starts_with(line, CONTROL))
+		{
+			log(reshade::log::level::info, line);
+			if (g_phase == phase::installing && starts_with(line, "==> "))
+				set_progress_detail(line.substr(4));
+			return true;
+		}
+
+		const std::string control = line.substr(std::char_traits<char>::length(CONTROL));
+		if (control == "install")
+		{
+			// Only while ReShade is still held back from loading shaders.
+			phase expected = phase::checking;
+			const bool go = g_phase.compare_exchange_strong(expected, phase::installing);
+			if (go)
+				set_progress("lzshade: updating", "Starting...");
+			else
+				log(reshade::log::level::warning, "ReShade is already loading shaders; leaving the update for the next start");
+			send(connection, go ? "go\n" : "later\n", go ? 3 : 6, 0);
+		}
+		else if (starts_with(control, "progress "))
+		{
+			unsigned long long done = 0, total = 0;
+			if (sscanf(control.c_str() + 9, "%llu %llu", &done, &total) == 2 && total != 0)
+				set_progress_value(static_cast<float>(done) / static_cast<float>(total));
+		}
+		return false;
+	}
+
+	// Listens on a free loopback port, starts lzshade pointed at it, and
+	// handles what it sends until it closes the connection.
+	void run_and_read(const std::wstring &exe, const std::string &game, const std::string &pfx, const std::string &command)
+	{
+		const SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		sockaddr_in address = {};
+		address.sin_family = AF_INET;
+		address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		int length = sizeof(address);
+		if (listener == INVALID_SOCKET ||
+			bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 ||
+			listen(listener, 1) != 0 ||
+			getsockname(listener, reinterpret_cast<sockaddr *>(&address), &length) != 0)
+		{
+			if (listener != INVALID_SOCKET)
+				closesocket(listener);
+			set_status("Couldn't start lzshade: no loopback socket.");
+			log(reshade::log::level::error, "couldn't open a loopback socket (error " + std::to_string(WSAGetLastError()) + ")");
+			return;
+		}
+
+		std::wstring command_line = quote(exe) +
+			L" update --on-launch --report-to 127.0.0.1:" + std::to_wstring(ntohs(address.sin_port)) +
+			L" --game-path " + quote(widen(game)) +
+			L" --prefix " + quote(widen(pfx));
+
+		set_status("Checking for updates...");
+		log(reshade::log::level::info, "running " + command + " update --on-launch");
+		STARTUPINFOW startup = { sizeof(startup) };
+		PROCESS_INFORMATION process = {};
+		if (!CreateProcessW(exe.c_str(), command_line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process))
+		{
+			closesocket(listener);
+			set_status("Couldn't start " + command + "; run `lzshade install` again.");
+			log(reshade::log::level::error, "couldn't start " + command + " (error " + std::to_string(GetLastError()) + ")");
+			return;
+		}
+		// Wine hands back no handles for a Linux program, but close any.
+		if (process.hProcess != nullptr)
+			CloseHandle(process.hProcess);
+		if (process.hThread != nullptr)
+			CloseHandle(process.hThread);
+
+		fd_set ready;
+		FD_ZERO(&ready);
+		FD_SET(listener, &ready);
+		timeval limit = { CONNECT_LIMIT_S, 0 };
+		const SOCKET connection = select(0, &ready, nullptr, nullptr, &limit) == 1 ? accept(listener, nullptr, nullptr) : INVALID_SOCKET;
+		closesocket(listener);
+		if (connection == INVALID_SOCKET)
+		{
+			set_status(command + " didn't respond; run `lzshade install` again.");
+			log(reshade::log::level::error, command + " didn't connect back; is it still there?");
+			return;
+		}
+
+		std::string pending, last_line;
+		char buffer[4096];
+		int received = 0;
+		while ((received = recv(connection, buffer, sizeof(buffer), 0)) > 0)
+		{
+			pending.append(buffer, received);
+			for (size_t end; (end = pending.find('\n')) != std::string::npos; pending.erase(0, end + 1))
+			{
+				std::string line = pending.substr(0, end);
+				if (!line.empty() && line.back() == '\r')
+					line.pop_back();
+				if (!line.empty() && handle_line(connection, line))
+					last_line = line;
+			}
+		}
+		if (!pending.empty() && handle_line(connection, pending))
+			last_line = pending;
+		closesocket(connection);
+
+		set_status(last_line.empty() ? "Done." : last_line);
+		if (starts_with(last_line, "Update failed"))
+			show_result("lzshade: update failed", last_line.substr(std::min<size_t>(last_line.size(), 15)), ERROR_SHOWN_MS);
+		else if (!last_line.empty() && last_line != "Everything is up to date.")
+			show_result(g_phase == phase::installing ? "lzshade: updated" : "lzshade", last_line, RESULT_SHOWN_MS);
+	}
+
+	void run_update(const std::string &command)
+	{
+		const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+		const auto unix_name = reinterpret_cast<unix_name_fn>(GetProcAddress(kernel32, "wine_get_unix_file_name"));
+		const auto dos_name = reinterpret_cast<dos_name_fn>(GetProcAddress(kernel32, "wine_get_dos_file_name"));
+		if (unix_name == nullptr || dos_name == nullptr)
+		{
+			set_status("Not running under Wine, so lzshade can't run.");
+			log(reshade::log::level::warning, "not running under Wine; skipping the update");
+			return;
+		}
+
+		const std::string game = game_dir(unix_name);
+		const std::string pfx = prefix(unix_name);
+		const std::wstring exe = to_dos(dos_name, command);
+		if (game.empty() || pfx.empty() || exe.empty())
+		{
+			set_status("Couldn't work out the game or Wine prefix folders.");
+			log(reshade::log::level::error, "couldn't work out the game folder, Wine prefix or lzshade path");
+			return;
+		}
+
+		WSADATA wsa;
+		if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+		{
+			set_status("Couldn't start lzshade: no network sockets.");
+			return;
+		}
+		run_and_read(exe, game, pfx, command);
+		WSACleanup();
+	}
+
+	DWORD WINAPI update_thread(LPVOID command)
+	{
+		run_update(*static_cast<std::string *>(command));
+		delete static_cast<std::string *>(command);
+		SetEvent(g_finished);
+		return 0;
+	}
+
+	void start_update()
+	{
+		reshade::get_config_value(nullptr, SECTION, "AutoUpdate", g_auto_update);
+		if (!g_auto_update)
+		{
+			set_status("Off.");
+			return;
+		}
+
+		char command[4096] = {};
+		size_t size = sizeof(command);
+		if (!reshade::get_config_value(nullptr, SECTION, "Command", command, &size) || command[0] == '\0')
+		{
+			set_status("ReShade.ini doesn't say where lzshade is; run `lzshade install` again.");
+			log(reshade::log::level::warning, "no [LZSHADE] Command in ReShade.ini; skipping the update");
+			return;
+		}
+
+		g_finished = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		if (g_finished == nullptr)
+		{
+			set_status("Couldn't start the update.");
+			return;
+		}
+		g_started = GetTickCount64();
+		const HANDLE worker = CreateThread(nullptr, 0, &update_thread, new std::string(command), 0, nullptr);
+		if (worker == nullptr)
+		{
+			set_status("Couldn't start the update.");
+			SetEvent(g_finished);
+			return;
+		}
+		CloseHandle(worker);
+	}
+
+	// The progress window, drawn with plain GDI on a thread of its own: the
+	// game's thread is the one being held, so it can't draw anything.
+	namespace progress_window
+	{
+		constexpr const wchar_t *CLASS_NAME = L"lzshade_progress";
+		constexpr int WIDTH = 460, HEIGHT = 104;
+		constexpr UINT_PTR TIMER = 1;
+
+		std::atomic<bool> g_show = false;
+		std::atomic<bool> g_close = false;
+		HFONT g_title_font = nullptr, g_text_font = nullptr;
+
+		void fill(HDC dc, int left, int top, int right, int bottom, COLORREF color)
+		{
+			const RECT rect = { left, top, right, bottom };
+			const HBRUSH brush = CreateSolidBrush(color);
+			FillRect(dc, &rect, brush);
+			DeleteObject(brush);
+		}
+
+		void text(HDC dc, const std::string &value, HFONT font, COLORREF color, int left, int top, int right, int bottom)
+		{
+			RECT rect = { left, top, right, bottom };
+			const std::wstring wide = widen(value);
+			SelectObject(dc, font);
+			SetTextColor(dc, color);
+			DrawTextW(dc, wide.c_str(), static_cast<int>(wide.size()), &rect, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | DT_VCENTER);
+		}
+
+		void paint(HWND window, HDC target)
+		{
+			RECT client;
+			GetClientRect(window, &client);
+			const int width = client.right, height = client.bottom;
+
+			// Drawn off screen first, so it doesn't flicker.
+			const HDC dc = CreateCompatibleDC(target);
+			const HBITMAP bitmap = CreateCompatibleBitmap(target, width, height);
+			const HGDIOBJ old_bitmap = SelectObject(dc, bitmap);
+			const HGDIOBJ old_font = GetCurrentObject(dc, OBJ_FONT);
+
+			fill(dc, 0, 0, width, height, RGB(70, 70, 78));
+			fill(dc, 1, 1, width - 1, height - 1, RGB(28, 28, 32));
+			SetBkMode(dc, TRANSPARENT);
+
+			const progress_state state = get_progress();
+			text(dc, state.title, g_title_font, RGB(236, 236, 242), 20, 14, width - 20, 40);
+			text(dc, state.detail, g_text_font, RGB(160, 160, 172), 20, 42, width - 20, 64);
+
+			const int left = 20, right = width - 20, top = height - 28, bottom = height - 20;
+			fill(dc, left, top, right, bottom, RGB(58, 58, 66));
+			const COLORREF bar = RGB(96, 150, 240);
+			if (state.progress >= 0.0f)
+			{
+				const float done = state.progress > 1.0f ? 1.0f : state.progress;
+				fill(dc, left, top, left + static_cast<int>((right - left) * done), bottom, bar);
+			}
+			else
+			{
+				// No percentage to show: a block sliding along the track.
+				const int span = right - left, block = span / 4;
+				const int offset = static_cast<int>(GetTickCount64() % 1500 * (span + block) / 1500) - block;
+				fill(dc, left + (offset < 0 ? 0 : offset), top, left + (offset + block > span ? span : offset + block), bottom, bar);
+			}
+
+			BitBlt(target, 0, 0, width, height, dc, 0, 0, SRCCOPY);
+			SelectObject(dc, old_font);
+			SelectObject(dc, old_bitmap);
+			DeleteObject(bitmap);
+			DeleteDC(dc);
+		}
+
+		// Centered over the game's window, or the screen if it has none yet.
+		void place(HWND window, HWND game)
+		{
+			RECT area = {};
+			if (game == nullptr || !IsWindow(game) || !GetWindowRect(game, &area) || area.right - area.left < WIDTH)
+			{
+				MONITORINFO monitor = { sizeof(monitor) };
+				GetMonitorInfoW(MonitorFromWindow(game, MONITOR_DEFAULTTOPRIMARY), &monitor);
+				area = monitor.rcWork;
+			}
+			const int x = area.left + (area.right - area.left - WIDTH) / 2;
+			const int y = area.top + (area.bottom - area.top - HEIGHT) / 2;
+			SetWindowPos(window, HWND_TOPMOST, x, y, WIDTH, HEIGHT, SWP_NOACTIVATE);
+		}
+
+		LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
+		{
+			switch (message)
+			{
+			case WM_TIMER:
+				if (g_close)
+				{
+					DestroyWindow(window);
+					return 0;
+				}
+				if (g_show && !IsWindowVisible(window))
+				{
+					place(window, reinterpret_cast<HWND>(GetWindowLongPtrW(window, GWLP_USERDATA)));
+					ShowWindow(window, SW_SHOWNOACTIVATE);
+				}
+				InvalidateRect(window, nullptr, FALSE);
+				return 0;
+			case WM_PAINT:
+			{
+				PAINTSTRUCT ps;
+				const HDC dc = BeginPaint(window, &ps);
+				paint(window, dc);
+				EndPaint(window, &ps);
+				return 0;
+			}
+			case WM_PRINTCLIENT:
+				paint(window, reinterpret_cast<HDC>(wparam));
+				return 0;
+			case WM_ERASEBKGND:
+				return 1;
+			case WM_MOUSEACTIVATE:
+				return MA_NOACTIVATE;
+			case WM_DESTROY:
+				PostQuitMessage(0);
+				return 0;
+			}
+			return DefWindowProcW(window, message, wparam, lparam);
+		}
+
+		DWORD WINAPI thread(LPVOID game)
+		{
+			WNDCLASSEXW window_class = { sizeof(window_class) };
+			window_class.lpfnWndProc = &window_proc;
+			window_class.hInstance = g_module;
+			window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+			window_class.lpszClassName = CLASS_NAME;
+			RegisterClassExW(&window_class); // Fails harmlessly if already registered.
+
+			g_title_font = CreateFontW(-17, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+				CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+			g_text_font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+				CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+
+			const HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+				CLASS_NAME, L"lzshade", WS_POPUP, 0, 0, WIDTH, HEIGHT, nullptr, nullptr, g_module, nullptr);
+			if (window != nullptr)
+			{
+				SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(game));
+				SetTimer(window, TIMER, 33, nullptr);
+				MSG message;
+				while (GetMessageW(&message, nullptr, 0, 0) > 0)
+				{
+					TranslateMessage(&message);
+					DispatchMessageW(&message);
+				}
+			}
+
+			DeleteObject(g_title_font);
+			DeleteObject(g_text_font);
+			return 0;
+		}
+
+		// Starts the window hidden; `show` puts it up.
+		HANDLE open(HWND game)
+		{
+			g_show = false;
+			g_close = false;
+			return CreateThread(nullptr, 0, &thread, game, 0, nullptr);
+		}
+
+		void show()
+		{
+			g_show = true;
+		}
+
+		void close(HANDLE window_thread)
+		{
+			if (window_thread == nullptr)
+				return;
+			g_close = true;
+			WaitForSingleObject(window_thread, 1000);
+			CloseHandle(window_thread);
+		}
+	}
+
+	// On the game's render thread, before ReShade loads any shaders: waits
+	// for lzshade, with the progress window up while it installs or if its
+	// check is slow.
+	void on_init_effect_runtime(reshade::api::effect_runtime *runtime)
+	{
+		if (g_finished == nullptr || g_held.exchange(true))
+			return;
+		if (WaitForSingleObject(g_finished, 0) == WAIT_OBJECT_0)
+			return;
+
+		const ULONGLONG held_at = GetTickCount64();
+		const HANDLE window = progress_window::open(static_cast<HWND>(runtime->get_hwnd()));
+		while (WaitForSingleObject(g_finished, 50) == WAIT_TIMEOUT)
+		{
+			const ULONGLONG now = GetTickCount64();
+			const phase current = g_phase;
+			if (current == phase::installing)
+			{
+				progress_window::show();
+				if (now - held_at >= INSTALL_LIMIT_MS)
+				{
+					log(reshade::log::level::error, "lzshade is taking too long to install; loading shaders anyway");
+					break;
+				}
+			}
+			else if (current == phase::checking)
+			{
+				if (now - g_started >= CHECK_LIMIT_MS)
+				{
+					phase expected = phase::checking;
+					if (g_phase.compare_exchange_strong(expected, phase::released))
+					{
+						log(reshade::log::level::warning, "lzshade's check is taking too long; loading shaders without waiting");
+						break;
+					}
+					continue; // lzshade asked to install just now.
+				}
+				if (now - held_at >= SLOW_CHECK_MS)
+					progress_window::show();
+			}
+		}
+		progress_window::close(window);
+		log(reshade::log::level::info, "held ReShade's shader loading for " + std::to_string(GetTickCount64() - held_at) + " ms");
+	}
+
+	// The result in the corner of the game, for a few seconds after it starts.
+	void draw_result()
+	{
+		std::string title, text;
+		if (!take_result(title, text))
+			return;
+
+		const ImVec2 display = ImGui::GetIO().DisplaySize;
+		ImGui::SetNextWindowPos(ImVec2(display.x - 20.0f, 20.0f), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+		ImGui::SetNextWindowBgAlpha(0.85f);
+		const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+			ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
+			ImGuiWindowFlags_NoInputs;
+		if (ImGui::Begin("lzshade##result", nullptr, flags))
+		{
+			ImGui::TextUnformatted(title.c_str(), nullptr);
+			ImGui::TextDisabled("%s", text.c_str());
+		}
+		ImGui::End();
+	}
+
+	// Runs on the render thread every frame, overlay open or not.
+	void on_overlay(reshade::api::effect_runtime *)
+	{
+		draw_result();
+	}
+
+	void draw_settings(reshade::api::effect_runtime *)
+	{
+		if (ImGui::Checkbox("Update ReShade and shaders when the game starts", &g_auto_update))
+			reshade::set_config_value(nullptr, SECTION, "AutoUpdate", g_auto_update);
+		ImGui::TextWrapped("Last run: %s", get_status().c_str());
+		ImGui::TextDisabled("Takes effect the next time the game starts.");
+	}
+}
+
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
+{
+	switch (reason)
+	{
+	case DLL_PROCESS_ATTACH:
+		if (!reshade::register_addon(module))
+			return FALSE;
+		g_module = module;
+		reshade::register_overlay(nullptr, &draw_settings);
+		reshade::register_event<reshade::addon_event::init_effect_runtime>(&on_init_effect_runtime);
+		reshade::register_event<reshade::addon_event::reshade_overlay>(&on_overlay);
+		start_update();
+		break;
+	case DLL_PROCESS_DETACH:
+		reshade::unregister_event<reshade::addon_event::reshade_overlay>(&on_overlay);
+		reshade::unregister_event<reshade::addon_event::init_effect_runtime>(&on_init_effect_runtime);
+		reshade::unregister_overlay(nullptr, &draw_settings);
+		reshade::unregister_addon(module);
+		break;
+	}
+	return TRUE;
+}

@@ -32,16 +32,11 @@ pub fn fetch_latest_version() -> Result<String> {
 /// The installer is a .NET program with a zip of the DLLs appended, so the
 /// DLL comes out with a zip reader and nothing has to run under Wine.
 pub fn fetch_dll(version: &str, reporter: &dyn Reporter) -> Result<Vec<u8>> {
-    if !is_version(version) {
-        bail!("{version:?} isn't a ReShade version number");
-    }
-    let cache = paths::cache_dir()?;
-    let cached = cache.join(format!("ReShade64-{version}-Addon.dll"));
-    if let Ok(bytes) = fs::read(&cached)
-        && dll_version(&bytes).as_deref() == Some(version)
-    {
+    if let Some(bytes) = cached_dll(version)? {
         return Ok(bytes);
     }
+    let cache = paths::cache_dir()?;
+    let cached = cached_dll_path(version)?;
 
     reporter.step(&format!(
         "Downloading ReShade {version} with add-on support"
@@ -61,6 +56,23 @@ pub fn fetch_dll(version: &str, reporter: &dyn Reporter) -> Result<Vec<u8>> {
     fsutil::write_atomic(&cached, &bytes)?;
     fs::remove_file(&installer).with_context(|| format!("removing {}", installer.display()))?;
     Ok(bytes)
+}
+
+/// Whether [`fetch_dll`] would find `version` without downloading.
+pub fn is_cached(version: &str) -> bool {
+    matches!(cached_dll(version), Ok(Some(_)))
+}
+
+fn cached_dll(version: &str) -> Result<Option<Vec<u8>>> {
+    let bytes = fs::read(cached_dll_path(version)?).ok();
+    Ok(bytes.filter(|bytes| dll_version(bytes).as_deref() == Some(version)))
+}
+
+fn cached_dll_path(version: &str) -> Result<std::path::PathBuf> {
+    if !is_version(version) {
+        bail!("{version:?} isn't a ReShade version number");
+    }
+    Ok(paths::cache_dir()?.join(format!("ReShade64-{version}-Addon.dll")))
 }
 
 /// Puts the ReShade DLL into the game folder as `dxgi.dll`.
