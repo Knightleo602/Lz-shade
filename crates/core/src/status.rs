@@ -21,6 +21,8 @@ pub struct Status {
     pub d3dcompiler: DllKind,
     /// The gposingway version lzshade last installed.
     pub gposingway_version: Option<String>,
+    /// Updates keep ReShade on the version it was installed at.
+    pub reshade_pinned: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -49,13 +51,14 @@ pub fn collect(install: FfxivInstall) -> Result<Status> {
         None
     };
     let d3dcompiler = d3dcompiler::status(&install).context("checking d3dcompiler_47.dll")?;
-    let gposingway_version = State::load()?.gposingway_version;
+    let state = State::load()?;
 
     Ok(Status {
         install,
         game,
         d3dcompiler,
-        gposingway_version,
+        gposingway_version: state.gposingway_version,
+        reshade_pinned: state.reshade_pinned,
     })
 }
 
