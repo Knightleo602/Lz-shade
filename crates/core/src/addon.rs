@@ -1,0 +1,184 @@
+//! lzshade's ReShade add-on, which updates ReShade and the shaders each time
+//! the game starts.
+//!
+//! ReShade loads `lzshade.addon64` from the game folder whichever launcher
+//! started the game. The add-on reads its settings from the `[LZSHADE]`
+//! section of ReShade.ini, starts the native lzshade under Wine (Wine can run
+//! Linux programs) and holds ReShade's first frame until it finishes, so the
+//! shaders that load are the updated ones.
+//!
+//! The add-on runs a copy of lzshade kept in lzshade's data folder, so
+//! rebuilding or moving the lzshade binary doesn't break it.
+
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+use crate::install::Action;
+use crate::{fsutil, ini, paths};
+
+pub const FILE_NAME: &str = "lzshade.addon64";
+pub const SECTION: &str = "LZSHADE";
+/// `1` or `0`: whether the add-on runs an update as the game starts.
+pub const AUTO_UPDATE_KEY: &str = "AutoUpdate";
+/// The Linux path of the lzshade binary the add-on starts.
+pub const COMMAND_KEY: &str = "Command";
+
+const INI_NAME: &str = "ReShade.ini";
+
+/// The add-on, built from `addon/` when a mingw-w64 compiler was found at
+/// build time.
+#[cfg(lzshade_addon)]
+pub const EMBEDDED: Option<&[u8]> =
+    Some(include_bytes!(concat!(env!("OUT_DIR"), "/lzshade.addon64")));
+#[cfg(not(lzshade_addon))]
+pub const EMBEDDED: Option<&[u8]> = None;
+
+/// Where the copy of lzshade that the add-on runs is kept.
+pub fn helper_path() -> Result<PathBuf> {
+    Ok(paths::data_dir()?.join("bin/lzshade"))
+}
+
+/// What the add-on, its copy of lzshade and its settings in a game folder
+/// need. Always `Keep` when this lzshade was built without the add-on.
+pub fn action(game_dir: &Path) -> Result<Action> {
+    let Some(addon) = EMBEDDED else {
+        return Ok(Action::Keep);
+    };
+    let path = game_dir.join(FILE_NAME);
+    let installed = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Action::Install),
+        Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+    };
+    let helper = helper_path()?;
+    let ini = read_ini(game_dir)?;
+    let current = installed == addon
+        && helper_is_current(&helper)?
+        && ini::get(&ini, SECTION, COMMAND_KEY) == helper.to_str()
+        && ini::get(&ini, SECTION, AUTO_UPDATE_KEY).is_some();
+    Ok(if current {
+        Action::Keep
+    } else {
+        Action::Change { from: None }
+    })
+}
+
+/// Puts the add-on into the game folder, refreshes the copy of lzshade it
+/// runs and points ReShade.ini at that copy. Turns auto-update on unless
+/// it was turned off before.
+pub fn install(game_dir: &Path) -> Result<()> {
+    let Some(addon) = EMBEDDED else {
+        return Ok(());
+    };
+    let path = game_dir.join(FILE_NAME);
+    if fs::read(&path).ok().as_deref() != Some(addon) {
+        fsutil::write_atomic(&path, addon)?;
+    }
+
+    let helper = helper_path()?;
+    if !helper_is_current(&helper)? {
+        copy_self_to(&helper)?;
+    }
+
+    let mut ini = read_ini(game_dir)?;
+    let command = helper
+        .to_str()
+        .context("lzshade's data folder path isn't valid UTF-8")?;
+    ini = ini::set(&ini, SECTION, COMMAND_KEY, Some(command));
+    if ini::get(&ini, SECTION, AUTO_UPDATE_KEY).is_none() {
+        ini = ini::set(&ini, SECTION, AUTO_UPDATE_KEY, Some("1"));
+    }
+    write_ini(game_dir, &ini)
+}
+
+/// Whether updates run as the game starts, or `None` without the setting.
+pub fn auto_update(game_dir: &Path) -> Result<Option<bool>> {
+    let ini = read_ini(game_dir)?;
+    Ok(ini::get(&ini, SECTION, AUTO_UPDATE_KEY).map(is_true))
+}
+
+/// Turns updating as the game starts on or off.
+pub fn set_auto_update(game_dir: &Path, on: bool) -> Result<()> {
+    let ini = read_ini(game_dir)?;
+    let value = if on { "1" } else { "0" };
+    write_ini(
+        game_dir,
+        &ini::set(&ini, SECTION, AUTO_UPDATE_KEY, Some(value)),
+    )
+}
+
+/// Whether the add-on is in the game folder.
+pub fn is_installed(game_dir: &Path) -> bool {
+    game_dir.join(FILE_NAME).is_file()
+}
+
+/// ReShade writes booleans as `1` and `0`; accept the obvious spellings.
+fn is_true(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Whether `helper` holds the same lzshade as the one running now.
+fn helper_is_current(helper: &Path) -> Result<bool> {
+    let exe = std::env::current_exe().context("finding the lzshade binary")?;
+    if same_file(&exe, helper) {
+        return Ok(true);
+    }
+    let Ok(installed) = fs::read(helper) else {
+        return Ok(false);
+    };
+    let running = fs::read(&exe).with_context(|| format!("reading {}", exe.display()))?;
+    Ok(installed == running)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn copy_self_to(helper: &Path) -> Result<()> {
+    let exe = std::env::current_exe().context("finding the lzshade binary")?;
+    let bytes = fs::read(&exe).with_context(|| format!("reading {}", exe.display()))?;
+    let dir = helper
+        .parent()
+        .context("helper path has no parent folder")?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    fsutil::write_atomic(helper, &bytes)?;
+    fs::set_permissions(helper, fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("making {} executable", helper.display()))
+}
+
+/// ReShade.ini's text, or nothing if it doesn't exist yet.
+fn read_ini(game_dir: &Path) -> Result<String> {
+    let path = game_dir.join(INI_NAME);
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(text),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn write_ini(game_dir: &Path, text: &str) -> Result<()> {
+    fsutil::write_atomic(&game_dir.join(INI_NAME), text.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_reshade_booleans() {
+        assert!(is_true("1"));
+        assert!(is_true(" True"));
+        assert!(!is_true("0"));
+        assert!(!is_true(""));
+    }
+}

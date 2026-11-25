@@ -33,6 +33,20 @@ pub fn read_entry(zip_path: &Path, name: &str) -> Result<Vec<u8>> {
 /// under `dest`, or `None` to skip it. Symlinks in the zip are skipped, and a
 /// symlink already at a destination path is replaced rather than written through.
 /// Returns how many files were written.
+/// The path of every file and folder in the zip. Entries with unsafe paths
+/// are left out; [`extract`] refuses those anyway.
+pub fn entry_names(zip_path: &Path) -> Result<Vec<PathBuf>> {
+    let mut archive = open(zip_path)?;
+    let mut names = Vec::with_capacity(archive.len());
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index_raw(index)
+            .with_context(|| format!("reading entry {index} of {}", zip_path.display()))?;
+        names.extend(entry.enclosed_name());
+    }
+    Ok(names)
+}
+
 pub fn extract(
     zip_path: &Path,
     dest: &Path,

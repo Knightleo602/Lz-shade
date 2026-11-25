@@ -1,5 +1,6 @@
 //! What lzshade has installed, so updates and uninstall know what they own.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -24,6 +25,10 @@ pub struct State {
     pub d3dcompiler_installed: bool,
     /// Where Wine's original d3dcompiler_47.dll was backed up, for uninstall.
     pub d3dcompiler_backup: Option<PathBuf>,
+    /// The Wine prefix lzshade installed d3dcompiler_47.dll into.
+    pub prefix: Option<PathBuf>,
+    /// Extra shader repositories installed, by name, with their commit.
+    pub repos: BTreeMap<String, String>,
 }
 
 impl State {

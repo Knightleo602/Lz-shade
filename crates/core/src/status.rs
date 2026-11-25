@@ -6,11 +6,12 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use crate::d3dcompiler;
 use crate::game::FfxivInstall;
+use crate::repos::Config;
 use crate::reshade;
 use crate::state::State;
 use crate::wine::DllKind;
+use crate::{addon, d3dcompiler};
 
 #[derive(Debug, Serialize)]
 pub struct Status {
@@ -23,6 +24,17 @@ pub struct Status {
     pub gposingway_version: Option<String>,
     /// Updates keep ReShade on the version it was installed at.
     pub reshade_pinned: bool,
+    /// Extra shader repositories, in the order they were added.
+    pub repos: Vec<RepoStatus>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RepoStatus {
+    pub name: String,
+    pub url: String,
+    pub branch: Option<String>,
+    /// The commit installed, if the repo is installed.
+    pub commit: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -32,6 +44,10 @@ pub struct GameDirStatus {
     pub reshade_ini: bool,
     pub shaders_dir: bool,
     pub presets_dir: bool,
+    /// Whether lzshade's add-on is in the game folder.
+    pub lzshade_addon: bool,
+    /// `[LZSHADE] AutoUpdate` in ReShade.ini, if set.
+    pub auto_update: Option<bool>,
     /// ReShade add-on files (`*.addon`, `*.addon64`) next to the game.
     pub addons: Vec<String>,
 }
@@ -45,6 +61,8 @@ pub fn collect(install: FfxivInstall) -> Result<Status> {
             reshade_ini: game_dir.join("ReShade.ini").is_file(),
             shaders_dir: game_dir.join("reshade-shaders").is_dir(),
             presets_dir: game_dir.join("reshade-presets").is_dir(),
+            lzshade_addon: addon::is_installed(&game_dir),
+            auto_update: addon::auto_update(&game_dir)?,
             addons: list_addons(&game_dir)?,
         })
     } else {
@@ -59,6 +77,16 @@ pub fn collect(install: FfxivInstall) -> Result<Status> {
         d3dcompiler,
         gposingway_version: state.gposingway_version,
         reshade_pinned: state.reshade_pinned,
+        repos: Config::load()?
+            .repos
+            .into_iter()
+            .map(|repo| RepoStatus {
+                url: repo.url(),
+                commit: state.repos.get(&repo.name).cloned(),
+                name: repo.name,
+                branch: repo.branch,
+            })
+            .collect(),
     })
 }
 

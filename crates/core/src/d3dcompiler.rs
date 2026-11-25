@@ -61,7 +61,7 @@ pub fn install(install: &FfxivInstall, reporter: &dyn Reporter) -> Result<Outcom
         return Ok(Outcome::AlreadyNative);
     }
 
-    let dll = verified_dll(reporter)?;
+    let dll = fetch(reporter)?;
     let backup = match kind {
         DllKind::Missing => None,
         _ => Some(back_up_wine_copy(&target)?),
@@ -115,15 +115,23 @@ pub fn uninstall(install: &FfxivInstall, owned: bool, backup: Option<&Path>) -> 
     }
 }
 
+/// Whether [`fetch`] would find the DLL without downloading.
+pub fn is_cached() -> bool {
+    matches!(cached_dll(), Ok(Some(_)))
+}
+
+fn cached_dll() -> Result<Option<Vec<u8>>> {
+    let bytes = fs::read(paths::cache_dir()?.join(DLL_NAME)).ok();
+    Ok(bytes.filter(|bytes| download::sha256_bytes(bytes) == DLL_SHA256))
+}
+
 /// The DLL from lzshade's cache, downloading and checking it first if needed.
-fn verified_dll(reporter: &dyn Reporter) -> Result<Vec<u8>> {
-    let cache = paths::cache_dir()?;
-    let cached = cache.join(DLL_NAME);
-    if let Ok(bytes) = fs::read(&cached)
-        && download::sha256_bytes(&bytes) == DLL_SHA256
-    {
+pub fn fetch(reporter: &dyn Reporter) -> Result<Vec<u8>> {
+    if let Some(bytes) = cached_dll()? {
         return Ok(bytes);
     }
+    let cache = paths::cache_dir()?;
+    let cached = cache.join(DLL_NAME);
 
     reporter.step("Downloading d3dcompiler_47.dll (inside Firefox 62.0.3, 59 MB)");
     let zip = cache.join("firefox-62.0.3.zip");

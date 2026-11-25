@@ -10,6 +10,11 @@ use anyhow::{Context, Result};
 /// It's on the same drive, so moving even large shader folders is instant.
 pub const BACKUP_DIR: &str = ".lzshade-backup";
 
+/// Folder inside the game folder where new shader files are unpacked before
+/// they're swapped in, so an update that's cut short never leaves half a
+/// folder in place.
+pub const STAGING_DIR: &str = ".lzshade-staging";
+
 /// How many backups to keep before deleting the oldest.
 const KEEP_BACKUPS: usize = 3;
 
@@ -22,6 +27,16 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
     fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
+}
+
+/// Whether two paths lead to the same place. Wine hands out paths through
+/// its `dosdevices` links (`.../dosdevices/z:/mnt/...`), so they're
+/// compared after resolving links, falling back to comparing as written.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
 }
 
 /// Deletes a file, folder or symlink. A symlink is removed itself; what it
@@ -56,23 +71,67 @@ pub fn dir_size(path: &Path) -> u64 {
 /// under `dir/.lzshade-backup`, then deletes all but the newest few backups.
 /// Returns the new backup folder, or `None` if there was nothing to move.
 pub fn move_aside(dir: &Path, names: &[&str]) -> Result<Option<PathBuf>> {
+    let mut backup = None;
+    move_aside_into(dir, names, &mut backup)?;
+    Ok(backup)
+}
+
+/// Like [`move_aside`], but into `backup` once an earlier step has made one,
+/// so one update makes one backup folder.
+pub fn move_aside_into(dir: &Path, names: &[&str], backup: &mut Option<PathBuf>) -> Result<()> {
     let existing: Vec<&str> = names
         .iter()
         .copied()
         .filter(|name| dir.join(name).symlink_metadata().is_ok())
         .collect();
     if existing.is_empty() {
-        return Ok(None);
+        return Ok(());
     }
 
     let root = dir.join(BACKUP_DIR);
-    let backup = new_backup_dir(&root)?;
+    let (target, created) = match backup {
+        Some(target) => (target.clone(), false),
+        None => (new_backup_dir(&root)?, true),
+    };
+    *backup = Some(target.clone());
     for name in existing {
-        fs::rename(dir.join(name), backup.join(name))
-            .with_context(|| format!("moving {name} to {}", backup.display()))?;
+        fs::rename(dir.join(name), target.join(name))
+            .with_context(|| format!("moving {name} to {}", target.display()))?;
     }
-    prune_backups(&root)?;
-    Ok(Some(backup))
+    if created {
+        prune_backups(&root)?;
+    }
+    Ok(())
+}
+
+/// An empty staging folder in `dir`, clearing out anything an interrupted
+/// update left there.
+pub fn fresh_staging(dir: &Path) -> Result<PathBuf> {
+    let staging = dir.join(STAGING_DIR);
+    if staging.symlink_metadata().is_ok() {
+        remove_path(&staging)?;
+    }
+    fs::create_dir(&staging).with_context(|| format!("creating {}", staging.display()))?;
+    Ok(staging)
+}
+
+/// Moves `names` from `staging` into `dir`, after moving what they replace
+/// into `backup`. Each is a rename on the same drive, so it's instant.
+pub fn swap_in(
+    staging: &Path,
+    dir: &Path,
+    names: &[&str],
+    backup: &mut Option<PathBuf>,
+) -> Result<()> {
+    move_aside_into(dir, names, backup)?;
+    for name in names {
+        let from = staging.join(name);
+        if from.symlink_metadata().is_ok() {
+            fs::rename(&from, dir.join(name))
+                .with_context(|| format!("moving the new {name} into {}", dir.display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Named `<unix seconds>-<nanoseconds>`, fixed width, so names never repeat
@@ -131,6 +190,40 @@ mod tests {
         }
         let kept = fs::read_dir(dir.join(BACKUP_DIR)).unwrap().count();
         assert_eq!(kept, KEEP_BACKUPS);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn swaps_staged_folders_in_with_one_backup() {
+        let dir = temp_dir("swap-in");
+        fs::create_dir_all(dir.join("reshade-shaders")).unwrap();
+        fs::write(dir.join("reshade-shaders/old.fx"), "old").unwrap();
+        fs::write(dir.join("dxgi.dll"), "old").unwrap();
+        // Left by an update that was cut short.
+        fs::create_dir_all(dir.join(STAGING_DIR).join("reshade-shaders")).unwrap();
+        fs::write(dir.join(STAGING_DIR).join("reshade-shaders/partial.fx"), "").unwrap();
+
+        let staging = fresh_staging(&dir).unwrap();
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+        fs::create_dir_all(staging.join("reshade-shaders")).unwrap();
+        fs::write(staging.join("reshade-shaders/new.fx"), "new").unwrap();
+
+        let mut backup = None;
+        swap_in(
+            &staging,
+            &dir,
+            &["reshade-shaders", "reshade-presets"],
+            &mut backup,
+        )
+        .unwrap();
+        move_aside_into(&dir, &["dxgi.dll"], &mut backup).unwrap();
+
+        assert!(dir.join("reshade-shaders/new.fx").is_file());
+        assert!(!dir.join("reshade-shaders/old.fx").exists());
+        let backup = backup.unwrap();
+        assert!(backup.join("reshade-shaders/old.fx").is_file());
+        assert!(backup.join("dxgi.dll").is_file());
+        assert_eq!(fs::read_dir(dir.join(BACKUP_DIR)).unwrap().count(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }
 
