@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use lzshade_core::d3dcompiler::{self, Removal};
 use lzshade_core::game::{self, Source};
-use lzshade_core::install::{self, Summary};
+use lzshade_core::install::{self, Action, Plan, ReshadeChoice, Summary};
 use lzshade_core::report::{Reporter, Unit};
 use lzshade_core::reshade::{self, Installed};
 use lzshade_core::status::{self, Status};
@@ -45,12 +45,20 @@ enum Command {
         #[arg(long)]
         force: bool,
 
-        /// ReShade version to install (default: the latest on reshade.me)
+        /// ReShade version to install and keep through updates
+        /// (default: the latest on reshade.me)
         #[arg(long, value_name = "VERSION")]
         reshade_version: Option<String>,
     },
-    /// Update everything and repair anything Wine reset (not implemented yet)
-    Update,
+    /// Bring an install up to date and repair anything Wine reset
+    ///
+    /// ReShade stays on the version given to `install --reshade-version`, if
+    /// one was. Running `install` without it goes back to the latest.
+    Update {
+        /// Only show what's out of date; change nothing
+        #[arg(long)]
+        check: bool,
+    },
     /// Take out what lzshade installed and put Wine's d3dcompiler_47 back
     ///
     /// ReShade's files are moved to the game folder's .lzshade-backup folder.
@@ -90,10 +98,36 @@ fn main() -> Result<()> {
             let install = game::detect(&overrides)?;
             let options = install::Options {
                 force,
-                reshade_version,
+                reshade: reshade_version.map_or(ReshadeChoice::Latest, ReshadeChoice::Pin),
             };
-            let summary = install::run(&install, &options, &TermReporter::new())?;
-            print_summary(&summary, &install.game_dir());
+            let reporter = TermReporter::new();
+            let plan = install::plan(&install, &options, &reporter)?;
+            let summary = install::apply(&install, &plan, &reporter)?;
+            print_summary(&plan, &summary, &install.game_dir());
+        }
+        Command::Update { check } => {
+            let install = game::detect(&overrides)?;
+            let reporter = TermReporter::new();
+            let plan = install::plan_update(&install, &reporter)?;
+            println!();
+            print_plan(&plan);
+            println!();
+            if plan.is_up_to_date() {
+                println!("Everything is up to date.");
+                return Ok(());
+            }
+            if check {
+                println!("Run `lzshade update` to install these.");
+                return Ok(());
+            }
+            let summary = install::apply(&install, &plan, &reporter)?;
+            println!();
+            match &summary.backup {
+                Some(backup) => {
+                    println!("Done. Replaced files were moved to {}.", backup.display())
+                }
+                None => println!("Done."),
+            }
         }
         Command::Uninstall { purge, yes } => {
             let install = game::detect(&overrides)?;
@@ -118,9 +152,6 @@ fn main() -> Result<()> {
             }
             let summary = uninstall::run(&install, &plan, &options, &TermReporter::new())?;
             print_uninstall_summary(&summary, &plan, &install.game_dir());
-        }
-        Command::Update => {
-            bail!("not implemented yet; running `lzshade install` again updates for now")
         }
     }
     Ok(())
@@ -256,15 +287,79 @@ fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_000_000.0)
 }
 
-fn print_summary(summary: &Summary, game_dir: &Path) {
-    println!();
-    println!("Done.");
+/// What `lzshade update` is about to do, one row per part.
+fn print_plan(plan: &Plan) {
+    row(
+        "d3dcompiler_47",
+        match plan.d3dcompiler {
+            Action::Keep => "native DLL in place",
+            Action::Repair => "replaced since the last install; will reinstall the native DLL",
+            _ => "will install the native DLL",
+        },
+    );
+
+    let version = &plan.reshade_version;
+    let reshade = describe(
+        &plan.reshade,
+        version,
+        "dxgi.dll is missing or isn't ReShade",
+    );
     row(
         "ReShade",
-        &if summary.reshade_changed {
-            format!("{} installed as dxgi.dll", summary.reshade_version)
+        &match (
+            &plan.reshade,
+            plan.reshade_pinned,
+            plan.reshade_latest.as_deref(),
+        ) {
+            (_, false, _) => reshade,
+            (Action::Keep, true, Some(latest)) if latest != version => format!(
+                "{version}, pinned (the latest is {latest}; `lzshade install` switches to it)"
+            ),
+            (Action::Keep, true, _) => format!("{version}, pinned"),
+            (_, true, _) => format!("{reshade} (pinned)"),
+        },
+    );
+    row(
+        "gposingway",
+        &describe(
+            &plan.gposingway,
+            &plan.gposingway_version,
+            "shader or preset folder missing",
+        ),
+    );
+    if plan.write_ini {
+        row("ReShade.ini", "missing; will write gposingway's");
+    }
+}
+
+/// One part of a plan. `repair_reason` says what went missing.
+fn describe(action: &Action, version: &str, repair_reason: &str) -> String {
+    match action {
+        Action::Keep => format!("{version}, up to date"),
+        Action::Install => format!("will install {version}"),
+        Action::Change { from } => format!(
+            "{} → {version}",
+            from.as_deref().unwrap_or("unknown version")
+        ),
+        Action::Repair => format!("{repair_reason}; will reinstall {version}"),
+        Action::Reinstall => format!("will reinstall {version}"),
+    }
+}
+
+fn print_summary(plan: &Plan, summary: &Summary, game_dir: &Path) {
+    println!();
+    println!("Done.");
+    let pinned = if plan.reshade_pinned {
+        ", pinned for updates"
+    } else {
+        ""
+    };
+    row(
+        "ReShade",
+        &if plan.reshade.is_needed() {
+            format!("{} installed as dxgi.dll{pinned}", plan.reshade_version)
         } else {
-            format!("{} (already up to date)", summary.reshade_version)
+            format!("{} (already up to date{pinned})", plan.reshade_version)
         },
     );
     row(
@@ -284,13 +379,13 @@ fn print_summary(summary: &Summary, game_dir: &Path) {
     );
     row(
         "gposingway",
-        &if summary.gposingway_changed {
+        &if plan.gposingway.is_needed() {
             format!(
                 "{} ({} files)",
-                summary.gposingway_version, summary.files_extracted
+                plan.gposingway_version, summary.files_extracted
             )
         } else {
-            format!("{} (already up to date)", summary.gposingway_version)
+            format!("{} (already up to date)", plan.gposingway_version)
         },
     );
     row(
@@ -366,8 +461,13 @@ fn print_status(status: &Status) {
             Installed::Other => "dxgi.dll present but it isn't ReShade".to_owned(),
             Installed::Reshade { version } => {
                 format!(
-                    "{} (dxgi.dll)",
-                    version.as_deref().unwrap_or("unknown version")
+                    "{} (dxgi.dll{})",
+                    version.as_deref().unwrap_or("unknown version"),
+                    if status.reshade_pinned {
+                        ", pinned"
+                    } else {
+                        ""
+                    }
                 )
             }
         },

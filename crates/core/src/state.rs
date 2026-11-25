@@ -15,6 +15,9 @@ pub struct State {
     /// The game folder lzshade installed into.
     pub game_dir: Option<PathBuf>,
     pub reshade_version: Option<String>,
+    /// `reshade_version` was asked for by number, so updates keep it rather
+    /// than moving to the latest.
+    pub reshade_pinned: bool,
     pub gposingway_version: Option<String>,
     /// Whether lzshade put the native d3dcompiler_47.dll into the prefix, as
     /// opposed to finding one already there.

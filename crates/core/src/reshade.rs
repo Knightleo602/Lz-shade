@@ -122,7 +122,8 @@ pub fn latest_addon_version(html: &str) -> Option<String> {
     })
 }
 
-fn is_version(s: &str) -> bool {
+/// Whether `s` looks like a ReShade version number, such as `6.8.0`.
+pub fn is_version(s: &str) -> bool {
     !s.is_empty()
         && s.split('.')
             .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))

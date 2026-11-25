@@ -9,8 +9,23 @@ to date. Later phases add an in-game UI through a Dalamud plugin.
 
 ## Status
 
-`lzshade status`, `install` and `uninstall` work. Running `install` again only
-replaces what's out of date, so it doubles as an update until `update` exists.
+`lzshade status`, `install`, `update` and `uninstall` work, and the install has
+been checked in game.
+
+## Updating
+
+`lzshade update` checks reshade.me and gposingway for new versions and installs
+whatever is newer. It also puts back anything that has gone missing since the
+install: the native `d3dcompiler_47.dll` when Wine has restored its own copy,
+`dxgi.dll`, the shader and preset folders, and `ReShade.ini`. Nothing is
+downloaded when everything is current.
+
+`lzshade update --check` only lists what's out of date, and works while the
+game is running. A real update waits until the game is closed.
+
+`lzshade install --reshade-version 6.7.3` pins ReShade to that version and
+updates keep it there. Running `lzshade install` without a version goes back to
+the latest.
 
 ## Uninstalling
 
