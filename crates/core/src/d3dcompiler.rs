@@ -1,9 +1,10 @@
 //! The native `d3dcompiler_47.dll` ReShade needs to compile shaders on D3D11.
 //!
-//! Following the XIVLauncher developers' advice, the native DLL goes into the
-//! prefix's system32 rather than the game folder, and `WINEDLLOVERRIDES` is
-//! left alone. Wine may put its own copy back when XIVLauncher updates it, so
-//! this has to be checked on every update, not just at install.
+//! The native DLL goes into the prefix's system32 rather than the game
+//! folder, so `WINEDLLOVERRIDES` can be left alone; that's what XIVLauncher's
+//! developers recommend, and it works the same in a Proton prefix. Wine may
+//! put its own copy back when the launcher or Proton updates it, so this is
+//! checked on every update, not just at install.
 
 use std::fs;
 use std::io;
@@ -13,9 +14,10 @@ use anyhow::{Context, Result, bail};
 
 use crate::download;
 use crate::fsutil;
-use crate::game::FfxivInstall;
+use crate::game::GameInstall;
 use crate::paths;
 use crate::report::Reporter;
+use crate::state::State;
 use crate::wine::{self, DllKind};
 
 pub const DLL_NAME: &str = "d3dcompiler_47.dll";
@@ -33,7 +35,7 @@ const DLL_IN_ZIP: &str = "firefox/d3dcompiler_47.dll";
 pub const DLL_SHA256: &str = "0427b16ffb7d2f6f2d611cc9f0520f42c70bcbfbdc2fc0d47e8735fd1c79a308";
 
 /// What's in the prefix's system32 right now. Anything but `Native` needs fixing.
-pub fn status(install: &FfxivInstall) -> io::Result<DllKind> {
+pub fn status(install: &GameInstall) -> io::Result<DllKind> {
     wine::dll_kind(&install.system32().join(DLL_NAME))
 }
 
@@ -47,12 +49,13 @@ pub enum Outcome {
 
 /// Puts the native DLL into the prefix's system32, unless a native one is
 /// already there.
-pub fn install(install: &FfxivInstall, reporter: &dyn Reporter) -> Result<Outcome> {
+pub fn install(install: &GameInstall, reporter: &dyn Reporter) -> Result<Outcome> {
     let system32 = install.system32();
     if !system32.is_dir() {
         bail!(
-            "{} doesn't exist; start the game once through XIVLauncher so it creates the Wine prefix",
-            system32.display()
+            "{} doesn't exist; {}",
+            system32.display(),
+            install.prefix_hint()
         );
     }
     let target = system32.join(DLL_NAME);
@@ -64,7 +67,7 @@ pub fn install(install: &FfxivInstall, reporter: &dyn Reporter) -> Result<Outcom
     let dll = fetch(reporter)?;
     let backup = match kind {
         DllKind::Missing => None,
-        _ => Some(back_up_wine_copy(&target)?),
+        _ => Some(back_up_wine_copy(&target, &backup_path(&install.id)?)?),
     };
     fsutil::write_atomic(&target, &dll)?;
     Ok(Outcome::Installed { backup })
@@ -85,7 +88,7 @@ pub enum Removal {
 /// Undoes [`install`]: puts Wine's copy back, or removes lzshade's if the
 /// prefix had none. Only acts when `owned` (lzshade installed it) and the
 /// file is still exactly lzshade's DLL.
-pub fn uninstall(install: &FfxivInstall, owned: bool, backup: Option<&Path>) -> Result<Removal> {
+pub fn uninstall(install: &GameInstall, owned: bool, backup: Option<&Path>) -> Result<Removal> {
     if !owned {
         return Ok(Removal::LeftAlone);
     }
@@ -151,15 +154,30 @@ pub fn fetch(reporter: &dyn Reporter) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Where a game's copy of Wine's DLL is saved: one per game, since each
+/// prefix has its own Wine build. A backup lzshade recorded somewhere else
+/// before, and still has, stays where it is.
+fn backup_path(game: &str) -> Result<PathBuf> {
+    if let Some(recorded) = State::load(game)?.d3dcompiler_backup
+        && recorded.is_file()
+    {
+        return Ok(recorded);
+    }
+    Ok(paths::backup_dir()?
+        .join(game)
+        .join(format!("{DLL_NAME}.wine")))
+}
+
 /// Saves Wine's own copy once. Later runs keep that first backup, since by
 /// then system32 may hold lzshade's native copy.
-fn back_up_wine_copy(target: &std::path::Path) -> Result<PathBuf> {
-    let dir = paths::backup_dir()?;
-    let backup = dir.join(format!("{DLL_NAME}.wine"));
+fn back_up_wine_copy(target: &Path, backup: &Path) -> Result<PathBuf> {
     if !backup.exists() {
-        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        fs::copy(target, &backup)
+        let dir = backup
+            .parent()
+            .context("backup path has no parent folder")?;
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        fs::copy(target, backup)
             .with_context(|| format!("backing up {} to {}", target.display(), backup.display()))?;
     }
-    Ok(backup)
+    Ok(backup.to_path_buf())
 }

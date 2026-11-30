@@ -1,4 +1,6 @@
-//! Extra shader repositories from GitHub, on top of gposingway.
+//! Extra shader repositories from GitHub, on top of gposingway for FFXIV and
+//! on their own for other games. Each game has its own list, kept in
+//! games.json (see [`crate::games`]).
 //!
 //! Each repo's `Shaders` and `Textures` folders go into the game folder as
 //! `lzshade-shaders/Shaders/<name>` and `lzshade-shaders/Textures/<name>`.
@@ -73,37 +75,6 @@ impl Repo {
 
     fn git_ref(&self) -> &str {
         self.branch.as_deref().unwrap_or("HEAD")
-    }
-}
-
-/// The user's list of repos, in `~/.config/lzshade/repos.json`.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct Config {
-    #[serde(default)]
-    pub repos: Vec<Repo>,
-}
-
-impl Config {
-    pub fn load() -> Result<Self> {
-        let path = paths::repos_file()?;
-        match fs::read_to_string(&path) {
-            Ok(text) => {
-                serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
-        }
-    }
-
-    pub fn save(&self) -> Result<()> {
-        let path = paths::repos_file()?;
-        let dir = path.parent().context("repos file has no parent folder")?;
-        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        fsutil::write_atomic(&path, serde_json::to_string_pretty(self)?.as_bytes())
-    }
-
-    pub fn find(&self, name: &str) -> Option<&Repo> {
-        self.repos.iter().find(|repo| repo.name == name)
     }
 }
 

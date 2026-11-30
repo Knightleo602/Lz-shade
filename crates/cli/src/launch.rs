@@ -1,0 +1,287 @@
+//! `lzshade update --on-launch`: the update lzshade's ReShade add-on runs
+//! inside the starting game, and how it talks to the add-on.
+//!
+//! The add-on holds ReShade's first shader load until this finishes, so the
+//! shaders ReShade loads are the updated ones. Everything printed ends up in
+//! ReShade.log, and the last line is shown in the game and in the add-on's
+//! entry in ReShade's Add-ons tab. Only what's already downloaded is
+//! installed, so the game is only held up for a few seconds; the rest
+//! downloads in the background and goes in at the next start.
+
+use std::cell::Cell;
+use std::io::{self, IsTerminal, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::os::fd::OwnedFd;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use lzshade_core::game::{self, GameInstall, Overrides};
+use lzshade_core::hooks::{self, Hook};
+use lzshade_core::install::{self, ApplyOptions, Plan};
+use lzshade_core::report::{Reporter, Unit};
+
+use crate::background;
+use crate::commands::install::print_plan;
+
+/// Lines starting with this are for the add-on, not for people.
+const CONTROL: &str = "@lzshade:";
+
+pub fn run(overrides: &Overrides, report_to: Option<SocketAddr>) -> Result<()> {
+    let install = game::detect(overrides)?;
+    match report_to {
+        Some(address) => report_on_launch(address, &install),
+        None => update_on_launch(&install),
+    }
+}
+
+/// `--report-to <address>`: connects back to the add-on and runs the update
+/// with its output going there.
+///
+/// Wine starts Linux programs from the game with nothing on stdout, so the
+/// add-on listens on a loopback port instead. Running the update as a child
+/// with the connection as its stdout sends everything it prints, and the
+/// connection closes when it's done, crash or not.
+///
+/// Steam's `LD_PRELOAD` (its overlay, in 32 and 64-bit) is dropped for the
+/// child: lzshade doesn't need the overlay, and the loader's complaint about
+/// the 32-bit copy would otherwise end up in ReShade.log.
+fn report_on_launch(address: SocketAddr, install: &GameInstall) -> Result<()> {
+    let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_secs(5)) else {
+        // The add-on stopped waiting; update anyway, unheard.
+        return update_on_launch(install);
+    };
+    let exe = std::env::current_exe().context("finding the lzshade binary")?;
+    let status = Command::new(exe)
+        .arg("--game")
+        .arg(&install.id)
+        .arg("--game-path")
+        .arg(&install.game_dir)
+        .arg("--prefix")
+        .arg(&install.prefix)
+        .args(["update", "--on-launch"])
+        .env_remove("LD_PRELOAD")
+        // The add-on answers on the same connection; see `may_install`.
+        .stdin(Stdio::from(OwnedFd::from(stream.try_clone()?)))
+        .stdout(Stdio::from(OwnedFd::from(stream.try_clone()?)))
+        .stderr(Stdio::from(OwnedFd::from(stream)))
+        .status()
+        .context("running the update")?;
+    std::process::exit(status.code().unwrap_or(1));
+}
+
+/// The update itself, printing for the add-on.
+fn update_on_launch(install: &GameInstall) -> Result<()> {
+    // Wine passes paths through its dosdevices links; resolve them so
+    // they match what install recorded.
+    let install = GameInstall {
+        game_dir: install
+            .game_dir
+            .canonicalize()
+            .unwrap_or(install.game_dir.clone()),
+        prefix: install
+            .prefix
+            .canonicalize()
+            .unwrap_or(install.prefix.clone()),
+        ..install.clone()
+    };
+    match update(&install) {
+        Ok(line) => {
+            say(&line);
+            Ok(())
+        }
+        Err(err) => {
+            // One line, so the add-on shows the actual problem.
+            say(&format!("Update failed: {err:#}"));
+            std::process::exit(1);
+        }
+    }
+}
+
+/// What happened, as [`result_line`] puts it.
+#[derive(Default)]
+struct Outcome {
+    done: Vec<String>,
+    postponed: Vec<String>,
+    deferred: Vec<String>,
+    hook_skipped: bool,
+}
+
+fn update(install: &GameInstall) -> Result<String> {
+    let reporter = LaunchReporter::default();
+    let mut plan = install::plan_launch(install, &reporter)?;
+    print_plan(&plan);
+    let on_launch = hooks::has(install, Hook::OnLaunch);
+    let mut outcome = Outcome::default();
+    if !plan.is_up_to_date() {
+        outcome.deferred = plan.defer_uncached();
+        if !outcome.deferred.is_empty() {
+            background::start(install)?;
+        }
+    }
+    let work = !plan.is_up_to_date();
+    if !work && !on_launch {
+        return Ok(result_line(&outcome));
+    }
+
+    let pending = if work { pending(&plan) } else { Vec::new() };
+    if !may_install() {
+        outcome.postponed = pending.into_iter().map(|(name, _)| name).collect();
+        outcome.hook_skipped = on_launch;
+        return Ok(result_line(&outcome));
+    }
+    let changes = if work {
+        install::apply(install, &plan, &ApplyOptions { from_game: true }, &reporter)?.changes
+    } else {
+        Vec::new()
+    };
+    outcome.done = pending
+        .into_iter()
+        .map(|(name, next_start)| {
+            if next_start {
+                format!("{name} (from the next start)")
+            } else {
+                name
+            }
+        })
+        .collect();
+    hooks::run(install, Hook::OnLaunch, &changes, &reporter)?;
+    Ok(result_line(&outcome))
+}
+
+/// What the plan installs, in the order it does. The flag marks what's
+/// already loaded in the running game, so only counts from the next start.
+fn pending(plan: &Plan) -> Vec<(String, bool)> {
+    let mut pending = Vec::new();
+    if plan.addon.is_needed() {
+        pending.push(("lzshade's add-on".to_owned(), true));
+    }
+    if plan.uses_gposingway && plan.gposingway.is_needed() {
+        pending.push((format!("gposingway {}", plan.gposingway_version), false));
+    }
+    pending.extend(
+        plan.repos
+            .iter()
+            .filter(|repo| repo.action.is_needed())
+            .map(|repo| (repo.repo.name.clone(), false)),
+    );
+    if plan.reshade.is_needed() {
+        pending.push((format!("ReShade {}", plan.reshade_version), true));
+    }
+    if plan.d3dcompiler.is_needed() {
+        pending.push(("d3dcompiler_47".to_owned(), true));
+    }
+    pending
+}
+
+/// The one-line result the add-on shows in the game and in ReShade's
+/// Add-ons tab.
+fn result_line(outcome: &Outcome) -> String {
+    let mut sentences = Vec::new();
+    if !outcome.done.is_empty() {
+        sentences.push(format!("Updated {}.", outcome.done.join(", ")));
+    }
+    if !outcome.postponed.is_empty() {
+        sentences.push(format!(
+            "{} will go in next time the game starts; the check took too long this time.",
+            outcome.postponed.join(", ")
+        ));
+    } else if outcome.hook_skipped {
+        sentences
+            .push("The on_launch hook didn't run; the check took too long this time.".to_owned());
+    }
+    if !outcome.deferred.is_empty() {
+        sentences.push(format!(
+            "Downloading {} in the background for next time.",
+            outcome.deferred.join(", ")
+        ));
+    }
+    if sentences.is_empty() {
+        "Everything is up to date.".to_owned()
+    } else {
+        sentences.join(" ")
+    }
+}
+
+/// Prints a line for the add-on, carrying on if the game has gone away:
+/// an install that has started should finish, not stop half-way.
+fn say(line: &str) {
+    let _ = writeln!(io::stdout(), "{line}");
+}
+
+/// Asks the add-on whether lzshade may change the game's files, and waits
+/// for the answer.
+///
+/// The add-on holds ReShade's first shader load while lzshade runs and
+/// answers `go`; if lzshade took so long that the add-on let ReShade carry
+/// on, it answers `later`, since ReShade may be reading the files. With
+/// nobody listening (stdin is a terminal), or the add-on hanging up because
+/// the game closed, nothing is reading them, so it goes ahead.
+fn may_install() -> bool {
+    if io::stdin().is_terminal() {
+        return true;
+    }
+    say(&format!("{CONTROL}install"));
+    let mut answer = String::new();
+    match io::stdin().read_line(&mut answer) {
+        Ok(0) | Err(_) => true,
+        Ok(_) => answer.trim() != "later",
+    }
+}
+
+/// Output for the add-on: steps as plain lines, and progress as control
+/// lines it draws as a progress bar, at most one per percent.
+#[derive(Default)]
+struct LaunchReporter {
+    last: Cell<Option<u64>>,
+}
+
+impl Reporter for LaunchReporter {
+    fn step(&self, message: &str) {
+        say(&format!("==> {message}"));
+    }
+
+    fn progress(&self, done: u64, total: Option<u64>, _unit: Unit) {
+        let Some(total) = total.filter(|&total| total > 0) else {
+            return;
+        };
+        let percent = done * 100 / total;
+        if self.last.replace(Some(percent)) != Some(percent) {
+            say(&format!("{CONTROL}progress {done} {total}"));
+        }
+    }
+
+    fn progress_done(&self) {
+        self.last.set(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn result_lines() {
+        let line = |outcome: Outcome| result_line(&outcome);
+        assert_eq!(line(Outcome::default()), "Everything is up to date.");
+        assert_eq!(
+            line(Outcome {
+                done: vec![
+                    "gposingway 8.3.1".into(),
+                    "ReShade 6.8.0 (from the next start)".into()
+                ],
+                deferred: vec!["sweetfx".into()],
+                ..Outcome::default()
+            }),
+            "Updated gposingway 8.3.1, ReShade 6.8.0 (from the next start). \
+             Downloading sweetfx in the background for next time."
+        );
+        assert_eq!(
+            line(Outcome {
+                hook_skipped: true,
+                ..Outcome::default()
+            }),
+            "The on_launch hook didn't run; the check took too long this time."
+        );
+    }
+}

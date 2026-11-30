@@ -6,8 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use crate::game::FfxivInstall;
-use crate::repos::Config;
+use crate::game::GameInstall;
 use crate::reshade;
 use crate::state::State;
 use crate::wine::DllKind;
@@ -15,11 +14,13 @@ use crate::{addon, d3dcompiler};
 
 #[derive(Debug, Serialize)]
 pub struct Status {
-    pub install: FfxivInstall,
+    pub install: GameInstall,
     /// `None` when the game folder isn't there, for example because its
     /// drive isn't mounted.
     pub game: Option<GameDirStatus>,
     pub d3dcompiler: DllKind,
+    /// Whether lzshade has a record of installing this game.
+    pub installed: bool,
     /// The gposingway version lzshade last installed.
     pub gposingway_version: Option<String>,
     /// Updates keep ReShade on the version it was installed at.
@@ -52,7 +53,7 @@ pub struct GameDirStatus {
     pub addons: Vec<String>,
 }
 
-pub fn collect(install: FfxivInstall) -> Result<Status> {
+pub fn collect(install: GameInstall) -> Result<Status> {
     let game_dir = install.game_dir();
     let game = if game_dir.is_dir() {
         Some(GameDirStatus {
@@ -69,24 +70,27 @@ pub fn collect(install: FfxivInstall) -> Result<Status> {
         None
     };
     let d3dcompiler = d3dcompiler::status(&install).context("checking d3dcompiler_47.dll")?;
-    let state = State::load()?;
+    let state = State::load(&install.id)?;
+    let repos = install
+        .repos
+        .iter()
+        .cloned()
+        .map(|repo| RepoStatus {
+            url: repo.url(),
+            commit: state.repos.get(&repo.name).cloned(),
+            name: repo.name,
+            branch: repo.branch,
+        })
+        .collect();
 
     Ok(Status {
         install,
         game,
         d3dcompiler,
+        installed: state.game_dir.is_some(),
         gposingway_version: state.gposingway_version,
         reshade_pinned: state.reshade_pinned,
-        repos: Config::load()?
-            .repos
-            .into_iter()
-            .map(|repo| RepoStatus {
-                url: repo.url(),
-                commit: state.repos.get(&repo.name).cloned(),
-                name: repo.name,
-                branch: repo.branch,
-            })
-            .collect(),
+        repos,
     })
 }
 

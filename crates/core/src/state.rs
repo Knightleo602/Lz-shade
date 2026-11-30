@@ -1,4 +1,8 @@
 //! What lzshade has installed, so updates and uninstall know what they own.
+//!
+//! `state.json` keeps one record per game, by id. Before lzshade looked
+//! after more than FFXIV the file was a single record; that's read as
+//! FFXIV's and written back in the new shape.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -10,7 +14,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::paths;
 
-#[derive(Debug, Default, Clone, Deserialize, Serialize)]
+/// The single record of state files from before lzshade looked after
+/// more than one game belonged to this game, the only one it supported then.
+const LEGACY_GAME: &str = "ffxiv";
+
+/// What lzshade installed for one game.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct State {
     /// The game folder lzshade installed into.
@@ -31,6 +40,13 @@ pub struct State {
     pub repos: BTreeMap<String, String>,
 }
 
+/// The whole state file.
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct StateFile {
+    #[serde(default)]
+    games: BTreeMap<String, State>,
+}
+
 impl State {
     /// Whether lzshade installed the native d3dcompiler_47.dll. State files
     /// from before `d3dcompiler_installed` existed only recorded the backup.
@@ -38,8 +54,33 @@ impl State {
         self.d3dcompiler_installed || self.d3dcompiler_backup.is_some()
     }
 
-    /// Deletes the state file, as after an uninstall.
-    pub fn remove() -> Result<()> {
+    /// The record for `game`, or an empty one if lzshade hasn't installed it.
+    pub fn load(game: &str) -> Result<Self> {
+        Ok(load_file()?.games.remove(game).unwrap_or_default())
+    }
+
+    /// Every game's record, by id.
+    pub fn all() -> Result<BTreeMap<String, Self>> {
+        Ok(load_file()?.games)
+    }
+
+    /// Writes the record for `game`, keeping the other games' records.
+    pub fn save(&self, game: &str) -> Result<()> {
+        let mut file = load_file()?;
+        file.games.insert(game.to_owned(), self.clone());
+        save_file(&file)
+    }
+
+    /// Deletes the record for `game`, as after an uninstall, and the file
+    /// once no game has one.
+    pub fn remove(game: &str) -> Result<()> {
+        let mut file = load_file()?;
+        if file.games.remove(game).is_none() {
+            return Ok(());
+        }
+        if !file.games.is_empty() {
+            return save_file(&file);
+        }
         let path = paths::state_file()?;
         match fs::remove_file(&path) {
             Err(err) if err.kind() != io::ErrorKind::NotFound => {
@@ -48,28 +89,81 @@ impl State {
             _ => Ok(()),
         }
     }
+}
 
-    /// Loads the state file, or an empty state if lzshade hasn't installed anything.
-    pub fn load() -> Result<Self> {
-        let path = paths::state_file()?;
-        match fs::read_to_string(&path) {
-            Ok(text) => {
-                serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
-        }
+fn load_file() -> Result<StateFile> {
+    let path = paths::state_file()?;
+    match fs::read_to_string(&path) {
+        Ok(text) => parse(&text).with_context(|| format!("parsing {}", path.display())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(StateFile::default()),
+        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Reads either shape of the file: per game, or the older single record,
+/// which was always FFXIV's.
+fn parse(text: &str) -> Result<StateFile> {
+    let value: serde_json::Value = serde_json::from_str(text)?;
+    if value.get("games").is_some() {
+        return Ok(serde_json::from_value(value)?);
+    }
+    let legacy: State = serde_json::from_value(value)?;
+    let mut file = StateFile::default();
+    if legacy != State::default() {
+        file.games.insert(LEGACY_GAME.to_owned(), legacy);
+    }
+    Ok(file)
+}
+
+/// Replaces the file in one step so a crash can't leave half of it.
+fn save_file(file: &StateFile) -> Result<()> {
+    let path = paths::state_file()?;
+    let dir = path.parent().context("state file has no parent folder")?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, serde_json::to_string_pretty(file)?)
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_single_record_as_ffxiv() {
+        let file = parse(
+            r#"{
+              "game_dir": "/games/FINAL FANTASY XIV Online/game",
+              "reshade_version": "6.8.0",
+              "gposingway_version": "8.3.1",
+              "prefix": "/home/someone/.xlcore/wineprefix",
+              "repos": {}
+            }"#,
+        )
+        .unwrap();
+        let ffxiv = &file.games[LEGACY_GAME];
+        assert_eq!(ffxiv.reshade_version.as_deref(), Some("6.8.0"));
+        assert_eq!(ffxiv.gposingway_version.as_deref(), Some("8.3.1"));
+        assert_eq!(file.games.len(), 1);
     }
 
-    /// Writes the state file, replacing it in one step so a crash can't leave half a file.
-    pub fn save(&self) -> Result<()> {
-        let path = paths::state_file()?;
-        let dir = path.parent().context("state file has no parent folder")?;
-        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_string_pretty(self)?)
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
-        Ok(())
+    #[test]
+    fn reads_records_per_game() {
+        let file = parse(
+            r#"{"games": {
+              "ffxiv": {"reshade_version": "6.8.0"},
+              "relink": {"reshade_version": "6.7.3", "reshade_pinned": true}
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(file.games.len(), 2);
+        assert!(file.games["relink"].reshade_pinned);
+    }
+
+    #[test]
+    fn an_empty_record_is_no_record() {
+        assert!(parse("{}").unwrap().games.is_empty());
     }
 }

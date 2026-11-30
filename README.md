@@ -1,19 +1,96 @@
 # lzshade
 
-A lazy ReShade and shader manager for Final Fantasy XIV on Linux.
+A lazy ReShade and shader manager for Windows games under Wine and Proton on
+Linux.
 
-It installs the ReShade add-on build into an XIVLauncher.Core game, puts a native
-`d3dcompiler_47.dll` into the Wine prefix, and keeps the
-[gposingway](https://github.com/gposingway/gposingway) shader and preset pack up
-to date, along with any extra shader repositories from GitHub. A small ReShade
-add-on updates everything as the game starts, whichever launcher starts it.
+It installs the ReShade add-on build next to a game's exe, puts a native
+`d3dcompiler_47.dll` into its Wine prefix, and keeps shaders up to date: the
+[gposingway](https://github.com/gposingway/gposingway) pack for FFXIV, and
+any shader repositories from GitHub. A small ReShade add-on updates everything
+as the game starts, whichever launcher starts it. Each game has a YAML file
+saying how to find it and anything particular to it, down to shell hooks.
 Later phases add an in-game UI through a Dalamud plugin.
 
 ## Status
 
-`lzshade status`, `install`, `update`, `uninstall`, `repo` and `auto-update`
-work, and both the install and the game-start add-on have been checked in
-game.
+`lzshade status`, `install`, `update`, `uninstall`, `game`, `repo` and
+`auto-update` work. The install and the game-start add-on have been checked in
+game with FFXIV.
+
+## Games
+
+lzshade looks after the games that have a file in `~/.config/lzshade/games/`,
+one `<id>.yaml` each; the id is what `--game` (or `-g`, or `LZSHADE_GAME`)
+takes. With only one game, `--game` isn't needed, and `status` and `update`
+without it cover every game lzshade has installed into.
+
+```bash
+lzshade game add ffxiv                                 # the file lzshade ships for FFXIV
+lzshade game add relink --steam "Granblue Fantasy"     # any Steam game under Proton
+lzshade --game relink repo add CeeJayDK/SweetFX
+lzshade --game relink install
+lzshade game list
+```
+
+FFXIV's file ([`games/ffxiv.yaml`](games/ffxiv.yaml)) finds the game through
+XIVLauncher.Core's `launcher.ini` (native, Flatpak, or through Steam with XLM)
+and turns on gposingway. `game add --steam` finds a Steam game's folder through
+Steam's library files, picks the exe that imports Direct3D 10, 11 or 12
+(`--exe` picks another), and starts it on ReShade's standard effects
+([crosire/reshade-shaders](https://github.com/crosire/reshade-shaders)).
+ReShade goes next to the exe as `dxgi.dll`, so only Direct3D 10–12 games work
+so far. Proton already prefers a native `dxgi.dll`, so no launch options are
+needed. Any other game gets a file written by hand.
+
+A game's file, with everything it can hold:
+
+```yaml
+name: Some Game
+# The exe, relative to the install folder. ReShade goes next to it.
+exe: Binaries/Win64/SomeGame.exe
+
+# How to find the install folder and Wine prefix: one of these.
+locate:
+  steam: 123456                   # Steam's library, with Proton's prefix
+  # install_dir: ~/Games/some-game   (with prefix: below)
+  # script: |                        prints install_dir=... and prefix=...
+  # prefix: ~/Games/some-game/pfx    overrides the prefix the others find
+
+d3dcompiler: true    # put the native d3dcompiler_47.dll in the prefix (default)
+gposingway: false    # gposingway's shaders and presets, made for FFXIV
+
+repos:               # shader repositories from GitHub
+  - crosire/reshade-shaders
+  - url: CeeJayDK/SweetFX
+    name: sweetfx    # its folder name (default: the repo's name)
+    branch: master   # (default: the repo's default branch)
+
+reshade_ini:         # ReShade.ini settings, filled in when they're missing
+  GENERAL:
+    PreprocessorDefinitions: RESHADE_DEPTH_INPUT_IS_REVERSED=1
+
+hooks:               # shell scripts, run with sh -c in the game folder
+  before_update: ...    # before an install or update changes files; failing stops it
+  after_update: ...     # after it has
+  on_launch: ...        # each game start, before ReShade loads shaders
+  after_uninstall: ...
+```
+
+Unknown keys are refused, so a typo is reported with its line rather than
+ignored. Hooks get `LZSHADE_GAME`, `LZSHADE_GAME_NAME`, `LZSHADE_GAME_DIR`,
+`LZSHADE_PREFIX` and `LZSHADE_HOOK` in their environment, and `after_update`
+and `on_launch` also `LZSHADE_UPDATED`, what that run changed
+(`addon,gposingway,repo:sweetfx,reshade,d3dcompiler,reshade.ini`). The game
+waits for `on_launch`, and its output goes to `ReShade.log`. ReShade has read
+`ReShade.ini` by the time `on_launch` runs, so `reshade_ini` settings are
+filled in by `install` and `update` instead.
+
+Each game has its own install record and backup of Wine's `d3dcompiler_47.dll`.
+The add-on works out which game it's in from its folder, so updating as the
+game starts works the same way for every game. `lzshade game remove <id>`
+deletes a game's file once it's uninstalled. Settings from older lzshade
+versions (`games.json`, `repos.json`) are copied into game files the first
+time, and left in place for the older copy of lzshade the add-on may still run.
 
 ## Updating
 
@@ -56,8 +133,8 @@ repos, then ReShade.
 - A new ReShade `dxgi.dll`, add-on or d3dcompiler_47 takes effect from the
   next start, since the running ones are already loaded.
 - d3dcompiler_47 is only repaired in the Wine prefix lzshade installed into.
-  Starting the game from a different prefix (Proton's, say) leaves that one
-  alone.
+  Starting the game from a different prefix (FFXIV through Proton instead of
+  XIVLauncher, say) leaves that one alone.
 
 New shaders are unpacked into `game/.lzshade-staging` and swapped in once
 they're complete, so an update that's cut short leaves the previous ones in
@@ -92,8 +169,10 @@ picks another) and downloads it as a zip from GitHub, so git isn't needed.
 `update` and the game-start update refresh every repo. `--name` sets the
 folder name, which defaults to the repo's name in lower case.
 
-The list lives in `~/.config/lzshade/repos.json`. Repos gposingway already
-bundles will show up twice in ReShade, so add the ones it doesn't have.
+The repo commands work on one game's list (`--game` picks which), the
+`repos:` list in its file; they rewrite only that list, so comments elsewhere
+in the file stay. Repos gposingway already bundles will show up twice in
+ReShade, so add the ones it doesn't have.
 
 ## Uninstalling
 
@@ -103,13 +182,16 @@ bundles will show up twice in ReShade, so add the ones it doesn't have.
 `game/.lzshade-backup/` and puts Wine's own `d3dcompiler_47.dll` back. It only
 touches the game folder lzshade installed into, leaves a `dxgi.dll` that isn't
 ReShade alone, and leaves a native d3dcompiler it didn't install alone.
-Screenshots are never touched.
+`reshade-shaders` and `reshade-presets` are only taken out of games whose file
+has gposingway, which put them there. Screenshots are never touched. The
+game's `after_uninstall` hook runs last.
 
 `lzshade uninstall --purge` deletes those files instead, plus every backup,
-lzshade's downloads and state, and ReShade's compiled-shader cache in the
-prefix. It lists everything and asks first; `--yes` skips the question.
+ReShade's compiled-shader cache in the prefix and, once no other game has an
+install, lzshade's downloads and state. It lists everything and asks first;
+`--yes` skips the question.
 
-Set `LZSHADE_DATA_DIR` (and `LZSHADE_CONFIG_DIR` for the repo list) to use
+Set `LZSHADE_DATA_DIR` (and `LZSHADE_CONFIG_DIR` for the game files) to use
 different folders, for example to try things out against a fake game folder
 (`--game-path`, `--prefix`) without touching the real state.
 
@@ -132,40 +214,49 @@ sudo pacman -S mingw-w64-gcc
 
 `LZSHADE_ADDON_CXX` points the build at another compiler.
 
+Release builds are tuned for size and speed in the workspace `Cargo.toml`:
+link-time optimization across all crates, one codegen unit, stripped symbols,
+and `panic = "abort"`. The add-on is built with `-ffunction-sections
+-fdata-sections -Wl,--gc-sections`, so unused code is dropped from it and
+from the static C++ runtime.
+
 ## How the install works
 
-This follows the XIVLauncher developers' Linux recommendation:
+This follows the XIVLauncher developers' Linux recommendation for FFXIV, and
+works the same for other games:
 
-- ReShade with add-on support goes in `game/` as `dxgi.dll`. XIVLauncher already
-  loads it ahead of DXVK, so `WINEDLLOVERRIDES` is left alone. The version is
+- ReShade with add-on support goes next to the game's exe as `dxgi.dll`.
+  XIVLauncher and Proton already load it ahead of DXVK, so `WINEDLLOVERRIDES`
+  is left alone. The version is
   the latest on reshade.me, as gposingway's own guide recommends
   (`--reshade-version` picks another). The DLL is read straight out of the
   official installer, which is a zip appended to a .NET program.
 - The native `d3dcompiler_47.dll` goes in the prefix's `system32`, with Wine's
   copy backed up. It comes from Mozilla's Firefox 62.0.3 zip, the same DLL
   winetricks uses, checked against pinned SHA-256 hashes. Wine loads it without
-  any override. Wine may restore its own copy when XIVLauncher updates it, so
-  every run checks again.
+  any override. Wine may restore its own copy when the launcher or Proton
+  updates it, so every run checks again.
 - Shaders and presets come from gposingway's `gposingway-definitions.json`, the
   same file its Windows updater reads. Only `reshade-shaders/` and
   `reshade-presets/` are taken from the package, files it marks as deprecated
   are deleted, and an existing `ReShade.ini` is never overwritten.
 
-Anything replaced in the game folder is moved to `game/.lzshade-backup/`
+Anything replaced in the game folder is moved to `.lzshade-backup/` there
 (the newest three are kept). lzshade keeps its downloads, Wine's original
-d3dcompiler and its state in `~/.local/share/lzshade`.
+d3dcompiler for each game and its state in `~/.local/share/lzshade`.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `crates/core` | Library: finding the game, ReShade, d3dcompiler, gposingway, repos, state |
-| `crates/cli` | The `lzshade` command |
+| `games` | Game files lzshade ships (`ffxiv.yaml`), embedded in the binary |
+| `crates/core` | Library: game files and hooks, finding games, ReShade, d3dcompiler, gposingway, repos, state |
+| `crates/cli` | The `lzshade` command: `commands/` (one module per subcommand), `launch.rs` (the game-start update), `background.rs`, `output.rs` |
 | `addon` | The game-start ReShade add-on (C++), with ReShade's API headers and Dear ImGui's header |
 
 ## Roadmap
 
-1. CLI: install, update, uninstall and rollback for FFXIV
+1. CLI: install, update, uninstall and rollback, per game
 2. A C++ ReShade add-on with a local API for presets, techniques and uniforms
 3. A Dalamud plugin: preset switching, toggles, rules for GPose, cutscenes and zones
 4. A full in-game effect editor, with ReShade's own overlay kept as a fallback

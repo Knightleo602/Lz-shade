@@ -1,0 +1,173 @@
+//! The command line, as clap parses it.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand, ValueEnum};
+
+/// Lazy ReShade and shader manager for Wine and Proton games on Linux.
+#[derive(Parser)]
+#[command(name = "lzshade", version, about)]
+pub struct Cli {
+    /// The game to work on, by the id `lzshade game list` shows (default:
+    /// the only game, or for `status` and `update` every installed game)
+    #[arg(long, short, global = true, value_name = "ID", env = "LZSHADE_GAME")]
+    pub game: Option<String>,
+
+    /// The game's folder (default: what the game's file finds)
+    #[arg(long, global = true, value_name = "PATH")]
+    pub game_path: Option<PathBuf>,
+
+    /// The game's Wine prefix (default: what the game's file finds)
+    #[arg(long, global = true, value_name = "PATH")]
+    pub prefix: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Add, remove or list the games lzshade looks after
+    ///
+    /// Each game has a YAML file in ~/.config/lzshade/games/ saying how to
+    /// find it and what it gets: gposingway, shader repos, ReShade.ini
+    /// settings and hooks. `game add ffxiv` copies the file lzshade ships
+    /// for FFXIV, and `game add <id> --steam <app>` writes one for a Steam
+    /// game.
+    Game {
+        #[command(subcommand)]
+        command: GameCommand,
+    },
+    /// Show what's installed and what's missing
+    Status {
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install or bring up to date ReShade, d3dcompiler_47 and the shaders
+    Install {
+        /// Reinstall ReShade and the shaders even if they're up to date
+        #[arg(long)]
+        force: bool,
+
+        /// ReShade version to install and keep through updates
+        /// (default: the latest on reshade.me)
+        #[arg(long, value_name = "VERSION")]
+        reshade_version: Option<String>,
+    },
+    /// Bring installs up to date and repair anything Wine reset
+    ///
+    /// ReShade stays on the version given to `install --reshade-version`, if
+    /// one was. Running `install` without it goes back to the latest.
+    Update {
+        /// Only show what's out of date; change nothing
+        #[arg(long, conflicts_with = "download_only")]
+        check: bool,
+
+        /// Download what's out of date without installing it, so the next
+        /// update needs no downloads
+        #[arg(long)]
+        download_only: bool,
+
+        /// Run by lzshade's ReShade add-on as the game starts
+        #[arg(long, hide = true, conflicts_with_all = ["check", "download_only"])]
+        on_launch: bool,
+
+        /// Where the add-on listens for this run's output
+        #[arg(long, hide = true, requires = "on_launch", value_name = "ADDRESS")]
+        report_to: Option<SocketAddr>,
+    },
+    /// Turn updating as the game starts on or off, or show whether it's on
+    ///
+    /// lzshade's ReShade add-on does the updating, so this works whichever
+    /// launcher starts the game. The setting is `[LZSHADE] AutoUpdate` in
+    /// ReShade.ini, and ReShade's Add-ons tab has the same switch.
+    AutoUpdate {
+        #[arg(value_enum)]
+        state: Option<OnOff>,
+    },
+    /// Add, remove or list extra shader repositories from GitHub
+    ///
+    /// They're kept in the game's file. Each repo's Shaders and Textures
+    /// folders go into the game folder's lzshade-shaders folder, and
+    /// `update` follows the repo's latest commit.
+    Repo {
+        #[command(subcommand)]
+        command: RepoCommand,
+    },
+    /// Take out what lzshade installed and put Wine's d3dcompiler_47 back
+    ///
+    /// ReShade's files are moved to the game folder's .lzshade-backup folder.
+    /// Screenshots are never touched.
+    Uninstall {
+        /// Delete instead of backing up, and also delete every backup,
+        /// lzshade's downloads and ReShade's shader cache
+        #[arg(long)]
+        purge: bool,
+
+        /// Don't ask before deleting
+        #[arg(long, short)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum GameCommand {
+    /// Add a game, from a file lzshade ships (`ffxiv`) or from Steam
+    Add {
+        /// A short name for it on the command line, such as `relink`; also
+        /// the name of its file
+        id: String,
+
+        /// Its Steam app id, or part of its name as Steam shows it
+        #[arg(long, value_name = "APP")]
+        steam: Option<String>,
+
+        /// The game's exe, relative to its folder (default: the one that
+        /// uses Direct3D 10–12)
+        #[arg(long, value_name = "PATH", requires = "steam")]
+        exe: Option<PathBuf>,
+
+        /// What to call it in messages (default: its name on Steam)
+        #[arg(long, requires = "steam")]
+        name: Option<String>,
+    },
+    /// Stop looking after a game and delete its file (uninstall from it first)
+    Remove {
+        /// The id `lzshade game list` shows
+        id: String,
+    },
+    /// List the games, their files, and what lzshade has installed into each
+    List,
+}
+
+#[derive(Subcommand)]
+pub enum RepoCommand {
+    /// Add a repository and install its shaders
+    Add {
+        /// https://github.com/owner/repo, or just owner/repo
+        url: String,
+
+        /// Name for its folder (default: the repository's name in lower case)
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Branch or tag to follow (default: the repository's default branch)
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Remove a repository and delete its shaders from the game folder
+    Remove {
+        /// The name `lzshade repo list` shows
+        name: String,
+    },
+    /// List the repositories and the commit installed from each
+    List,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum OnOff {
+    On,
+    Off,
+}

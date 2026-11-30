@@ -9,20 +9,21 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 
 use crate::d3dcompiler::{self, Removal};
-use crate::game::{self, FfxivInstall};
+use crate::game::GameInstall;
+use crate::gposingway::PACK_DIRS;
+use crate::hooks::{self, Hook};
 use crate::report::Reporter;
 use crate::reshade::{self, Installed};
 use crate::state::State;
 use crate::{addon, fsutil, paths, repos};
 
 /// ReShade's files in the game folder, including ones ReShade writes itself.
-/// Screenshots are deliberately not here.
-const GAME_FILES: [&str; 8] = [
+/// gposingway's folders are added for games that get it. Screenshots are
+/// deliberately not here.
+const GAME_FILES: [&str; 6] = [
     reshade::DLL_NAME,
     addon::FILE_NAME,
     repos::DIR,
-    "reshade-shaders",
-    "reshade-presets",
     "ReShade.ini",
     "ReShadePreset.ini",
     "ReShade.log",
@@ -47,6 +48,9 @@ pub struct Plan {
     pub foreign_dxgi: bool,
     /// Extra folders deleted by a purge.
     pub purge_dirs: Vec<PathBuf>,
+    /// Other games lzshade has installed, whose sake a purge keeps
+    /// lzshade's downloads for.
+    pub other_games: Vec<String>,
 }
 
 impl Plan {
@@ -55,9 +59,9 @@ impl Plan {
     }
 }
 
-pub fn plan(install: &FfxivInstall, options: &Options) -> Result<Plan> {
+pub fn plan(install: &GameInstall, options: &Options) -> Result<Plan> {
     let game_dir = install.game_dir();
-    let state = State::load()?;
+    let state = State::load(&install.id)?;
     let installed_here = state
         .game_dir
         .as_deref()
@@ -68,7 +72,8 @@ pub fn plan(install: &FfxivInstall, options: &Options) -> Result<Plan> {
     // Without a record of installing here, these could be someone else's
     // ReShade setup, so they're only touched after an lzshade install.
     if installed_here {
-        for name in GAME_FILES {
+        let pack_dirs: &[&str] = if install.gposingway { &PACK_DIRS } else { &[] };
+        for &name in GAME_FILES.iter().chain(pack_dirs) {
             let path = game_dir.join(name);
             if path.symlink_metadata().is_err() {
                 continue;
@@ -88,10 +93,18 @@ pub fn plan(install: &FfxivInstall, options: &Options) -> Result<Plan> {
         }
     }
 
+    let other_games: Vec<String> = State::all()?
+        .into_keys()
+        .filter(|id| *id != install.id)
+        .collect();
     let mut purge_dirs = Vec::new();
     if options.purge {
         purge_dirs.push(game_dir.join(fsutil::BACKUP_DIR));
-        purge_dirs.push(paths::data_dir()?);
+        // Downloads, the add-on's copy of lzshade and the other games'
+        // records live here, so it only goes with the last game.
+        if other_games.is_empty() {
+            purge_dirs.push(paths::data_dir()?);
+        }
         purge_dirs.extend(shader_cache_dirs(install));
         purge_dirs.retain(|dir| dir.symlink_metadata().is_ok());
     }
@@ -101,6 +114,7 @@ pub fn plan(install: &FfxivInstall, options: &Options) -> Result<Plan> {
         game_files,
         foreign_dxgi,
         purge_dirs,
+        other_games,
     })
 }
 
@@ -113,16 +127,16 @@ pub struct Summary {
 }
 
 pub fn run(
-    install: &FfxivInstall,
+    install: &GameInstall,
     plan: &Plan,
     options: &Options,
     reporter: &dyn Reporter,
 ) -> Result<Summary> {
-    if game::is_running() {
-        bail!("FFXIV is running; close it before uninstalling");
+    if install.is_running() {
+        bail!("{} is running; close it before uninstalling", install.name);
     }
     let game_dir = install.game_dir();
-    let state = State::load()?;
+    let state = State::load(&install.id)?;
     let mut moved_to = None;
     let mut deleted = Vec::new();
 
@@ -145,7 +159,7 @@ pub fn run(
     }
 
     // This must run before a purge deletes the data folder holding Wine's copy.
-    let d3dcompiler = if plan.installed_here {
+    let d3dcompiler = if plan.installed_here && state.owns_d3dcompiler() {
         reporter.step("Restoring Wine's d3dcompiler_47.dll");
         d3dcompiler::uninstall(
             install,
@@ -156,13 +170,17 @@ pub fn run(
         Removal::LeftAlone
     };
     if plan.installed_here {
-        State::remove()?;
+        State::remove(&install.id)?;
     }
 
     for dir in &plan.purge_dirs {
         reporter.step(&format!("Deleting {}", dir.display()));
         fsutil::remove_path(dir)?;
         deleted.push(dir.clone());
+    }
+
+    if plan.installed_here {
+        hooks::run(install, Hook::AfterUninstall, &[], reporter)?;
     }
 
     Ok(Summary {
@@ -173,7 +191,7 @@ pub fn run(
 }
 
 /// ReShade's compiled-shader cache, `%TEMP%\ReShade`, for each Wine user.
-fn shader_cache_dirs(install: &FfxivInstall) -> Vec<PathBuf> {
+fn shader_cache_dirs(install: &GameInstall) -> Vec<PathBuf> {
     let Ok(users) = std::fs::read_dir(install.prefix.join("drive_c/users")) else {
         return Vec::new();
     };
