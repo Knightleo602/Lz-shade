@@ -1,0 +1,47 @@
+# lzshade's settings for Final Fantasy XIV.
+#
+# lzshade reads every .yaml file in ~/.config/lzshade/games/, one per game,
+# and the file's name is the game's id (`lzshade --game ffxiv ...`).
+
+name: Final Fantasy XIV
+
+# The game's exe, relative to the folder `locate` finds. ReShade goes next
+# to it, as dxgi.dll.
+exe: game/ffxiv_dx11.exe
+
+# XIVLauncher.Core keeps the game folder and the Wine prefix in its
+# launcher.ini, whether it runs natively, as a Flatpak or through Steam with
+# XLM. The script prints them for lzshade.
+locate:
+  script: |
+    for dir in "$HOME/.xlcore" "$HOME/.var/app/dev.goats.xivlauncher/data/xlcore"; do
+      [ -f "$dir/launcher.ini" ] || continue
+      game_path=$(tr -d '\r' < "$dir/launcher.ini" |
+        sed -n 's/^[[:space:]]*GamePath[[:space:]]*=[[:space:]]*//p' | sed 's/[[:space:]]*$//')
+      echo "install_dir=${game_path:-$dir/ffxiv}"
+      echo "prefix=$dir/wineprefix"
+      exit 0
+    done
+    echo "no XIVLauncher.Core config in ~/.xlcore or its Flatpak folder" >&2
+    exit 1
+
+# gposingway's shaders and presets, made for FFXIV's GPose. It also brings a
+# ReShade.ini when the game has none.
+gposingway: true
+
+# Extra shader repositories from GitHub; `lzshade repo add` adds to this.
+repos: []
+
+# More that can go in a game's file (see lzshade's README):
+#
+# d3dcompiler: false    # leave the prefix's d3dcompiler_47.dll alone
+#
+# reshade_ini:          # ReShade.ini settings, filled in when missing
+#   GENERAL:
+#     PerformanceMode: 1
+#
+# hooks:                # shell scripts, run in the game folder
+#   before_update: ...  # before lzshade changes the game's files
+#   after_update: ...   # after it has
+#   on_launch: ...      # each game start, before ReShade loads shaders
+#   after_uninstall: ...

@@ -1,0 +1,123 @@
+//! The shell scripts in a game's file: its hooks, run around updates and as
+//! the game starts, and the `locate` script that finds the game.
+//!
+//! Each runs with `sh -c` in the game folder, with stdin closed and these
+//! in its environment:
+//!
+//! - `LZSHADE_GAME`: the game's id
+//! - `LZSHADE_GAME_NAME`: its name
+//! - `LZSHADE_GAME_DIR`: the folder ReShade is in, next to the game's exe
+//! - `LZSHADE_PREFIX`: the game's Wine prefix
+//! - `LZSHADE_HOOK`: which hook is running
+//! - `LZSHADE_UPDATED`: for `after_update` and `on_launch`, what this run
+//!   changed, comma-separated: `addon`, `gposingway`, `repo:<name>`,
+//!   `reshade`, `d3dcompiler`, `reshade.ini`
+
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use anyhow::{Context, Result, bail};
+
+use crate::game::GameInstall;
+use crate::report::Reporter;
+
+/// When a hook runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hook {
+    BeforeUpdate,
+    AfterUpdate,
+    OnLaunch,
+    AfterUninstall,
+}
+
+impl Hook {
+    /// Its key in a game's file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Hook::BeforeUpdate => "before_update",
+            Hook::AfterUpdate => "after_update",
+            Hook::OnLaunch => "on_launch",
+            Hook::AfterUninstall => "after_uninstall",
+        }
+    }
+
+    fn script(self, install: &GameInstall) -> Option<&str> {
+        let hooks = &install.hooks;
+        match self {
+            Hook::BeforeUpdate => hooks.before_update.as_deref(),
+            Hook::AfterUpdate => hooks.after_update.as_deref(),
+            Hook::OnLaunch => hooks.on_launch.as_deref(),
+            Hook::AfterUninstall => hooks.after_uninstall.as_deref(),
+        }
+    }
+}
+
+/// Whether the game's file has `hook`.
+pub fn has(install: &GameInstall, hook: Hook) -> bool {
+    hook.script(install).is_some()
+}
+
+/// Runs `hook` if the game's file has it, with its output going where
+/// lzshade's does. `updated` names what this run changed.
+pub fn run(
+    install: &GameInstall,
+    hook: Hook,
+    updated: &[String],
+    reporter: &dyn Reporter,
+) -> Result<()> {
+    let Some(script) = hook.script(install) else {
+        return Ok(());
+    };
+    reporter.step(&format!("Running the {} hook", hook.name()));
+    let mut command = shell(script, hook.name());
+    command
+        .env("LZSHADE_GAME", &install.id)
+        .env("LZSHADE_GAME_NAME", &install.name)
+        .env("LZSHADE_GAME_DIR", &install.game_dir)
+        .env("LZSHADE_PREFIX", &install.prefix)
+        .env("LZSHADE_HOOK", hook.name())
+        .env("LZSHADE_UPDATED", updated.join(","))
+        .stdin(Stdio::null());
+    if install.game_dir.is_dir() {
+        command.current_dir(&install.game_dir);
+    }
+    let status = command
+        .status()
+        .with_context(|| format!("running the {} hook", hook.name()))?;
+    if !status.success() {
+        bail!(
+            "the {} hook in {} failed ({status})",
+            hook.name(),
+            install.config_file.display()
+        );
+    }
+    Ok(())
+}
+
+/// Runs a `locate` script and returns its output, failing with what it
+/// printed to stderr if it fails.
+pub fn run_locate(script: &str, file: &Path) -> Result<Output> {
+    let output = shell(script, "locate")
+        .stdin(Stdio::null())
+        .output()
+        .context("running the locate script")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let why = stderr.trim();
+        bail!(
+            "the locate script in {} failed ({}){}{}",
+            file.display(),
+            output.status,
+            if why.is_empty() { "" } else { ": " },
+            why
+        );
+    }
+    Ok(output)
+}
+
+/// `sh -c script`, with `$0` naming it in the shell's own error messages.
+fn shell(script: &str, name: &str) -> Command {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).arg(format!("lzshade-{name}"));
+    command
+}

@@ -7,9 +7,22 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 
+# Release builds trade build time for a smaller, faster binary: the whole
+# program optimized as one unit (lto, one codegen unit), symbols and debug
+# info stripped, and panics abort rather than unwind, since nothing catches
+# them.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+incremental = false
+
 [workspace.dependencies]
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 dirs = "6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -14,6 +14,8 @@ pub const RESHADE_URL: &str = "https://reshade.me";
 
 /// The file name ReShade takes in the game folder, so it loads ahead of DXVK's dxgi.
 pub const DLL_NAME: &str = "dxgi.dll";
+/// ReShade's settings file, next to its DLL.
+pub const INI_NAME: &str = "ReShade.ini";
 
 /// Installer URL for an add-on build, e.g. version `6.7.3`.
 pub fn addon_installer_url(version: &str) -> String {

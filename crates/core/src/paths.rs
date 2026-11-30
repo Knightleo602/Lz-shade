@@ -28,7 +28,19 @@ pub fn config_dir() -> Result<PathBuf> {
         .join("lzshade"))
 }
 
-/// The extra shader repositories to install.
+/// The games lzshade looks after, one `<id>.yaml` file each.
+pub fn games_dir() -> Result<PathBuf> {
+    Ok(config_dir()?.join("games"))
+}
+
+/// Every game in one file, from before the games folder. Read once and
+/// moved into it.
+pub fn legacy_games_file() -> Result<PathBuf> {
+    Ok(config_dir()?.join("games.json"))
+}
+
+/// The only game's extra shader repositories, from before games.json. Read
+/// once and moved into the games folder.
 pub fn repos_file() -> Result<PathBuf> {
     Ok(config_dir()?.join("repos.json"))
 }
@@ -43,7 +55,7 @@ pub fn backup_dir() -> Result<PathBuf> {
     Ok(data_dir()?.join("backups"))
 }
 
-/// Record of what lzshade installed.
+/// Record of what lzshade installed, for every game.
 pub fn state_file() -> Result<PathBuf> {
     Ok(data_dir()?.join("state.json"))
 }

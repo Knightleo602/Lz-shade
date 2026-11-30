@@ -1,0 +1,1069 @@
+//! The games lzshade looks after: one YAML file each in
+//! `~/.config/lzshade/games/`, named after the game's id.
+//!
+//! A game's file says how to find the game (through Steam, at fixed paths, or
+//! by running a script), which exe ReShade goes next to, and anything
+//! particular to that game: the gposingway pack, extra shader repositories,
+//! ReShade.ini settings, and shell hooks run around updates and as the game
+//! starts. Nothing about any one game is built into lzshade itself; FFXIV's
+//! file ships as a template (`games/ffxiv.yaml`) that `lzshade game add ffxiv`
+//! copies, and other games are added from Steam or written by hand.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::repos::Repo;
+use crate::state::State;
+use crate::steam::SteamGame;
+use crate::{fsutil, paths, pe};
+
+/// Ready-made game files that `lzshade game add <id>` starts from, by id.
+pub const TEMPLATES: &[(&str, &str)] = &[("ffxiv", include_str!("../../../games/ffxiv.yaml"))];
+
+/// The ready-made file for `id`, if lzshade ships one.
+pub fn template(id: &str) -> Option<&'static str> {
+    TEMPLATES
+        .iter()
+        .find(|(name, _)| *name == id)
+        .map(|(_, text)| *text)
+}
+
+/// One game lzshade looks after, as its file describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameConfig {
+    /// The game's id: its file's name, and what `--game` takes.
+    pub id: String,
+    /// The file it came from.
+    pub file: PathBuf,
+    /// What lzshade calls it in messages.
+    pub name: String,
+    /// The game's exe, relative to its install folder. ReShade goes next to it.
+    pub exe: PathBuf,
+    pub locate: Locate,
+    /// Whether to put the native d3dcompiler_47.dll into the Wine prefix.
+    pub d3dcompiler: bool,
+    /// Whether to install the gposingway shader and preset pack.
+    pub gposingway: bool,
+    /// Extra shader repositories, in the file's order.
+    pub repos: Vec<Repo>,
+    /// ReShade.ini settings to fill in when they're missing.
+    pub reshade_ini: Vec<IniSetting>,
+    pub hooks: Hooks,
+}
+
+/// How lzshade finds a game's install folder and Wine prefix. A file uses
+/// one of `steam`, `install_dir` and `script`; `prefix` goes with
+/// `install_dir`, and with the others it replaces the prefix they find.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Locate {
+    /// A Steam app id: the folder comes from Steam's library files and the
+    /// prefix is Proton's.
+    pub steam: Option<u32>,
+    /// The install folder, for a game outside Steam.
+    pub install_dir: Option<PathBuf>,
+    /// The Wine prefix the game runs in.
+    pub prefix: Option<PathBuf>,
+    /// A shell script that prints `install_dir=<path>` and `prefix=<path>`
+    /// lines, for launchers that keep these in their own config.
+    pub script: Option<String>,
+}
+
+/// Shell scripts a game's file can run, each with `sh -c` in the game folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hooks {
+    /// Before an install or update changes the game's files. Failing stops it.
+    pub before_update: Option<String>,
+    /// After an install or update has changed the game's files.
+    pub after_update: Option<String>,
+    /// Each time the game starts, after lzshade's own update and before
+    /// ReShade loads any shaders. The game waits for it.
+    pub on_launch: Option<String>,
+    /// After `lzshade uninstall`.
+    pub after_uninstall: Option<String>,
+}
+
+/// One ReShade.ini setting from a game's file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IniSetting {
+    pub section: String,
+    pub key: String,
+    pub value: String,
+}
+
+impl GameConfig {
+    /// The exe's file name, which is also the name its process runs under.
+    pub fn exe_name(&self) -> &str {
+        self.exe
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+    }
+
+    /// The folder holding the exe, for the game installed in `install_dir`.
+    pub fn game_dir_in(&self, install_dir: &Path) -> PathBuf {
+        match self.exe.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => install_dir.join(dir),
+            _ => install_dir.to_path_buf(),
+        }
+    }
+
+    /// Parses a game's file. `id` and `file` are where it came from.
+    pub fn parse(id: &str, file: &Path, text: &str) -> Result<Self> {
+        let raw: RawConfig = serde_saphyr::from_str(text)
+            .map_err(|err| anyhow::anyhow!("{err}"))
+            .with_context(|| format!("reading {}", file.display()))?;
+        raw.into_config(id, file)
+            .with_context(|| format!("in {}", file.display()))
+    }
+}
+
+/// A game's file as written. Unknown keys are refused, so a misspelt one
+/// isn't silently ignored.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    name: String,
+    exe: PathBuf,
+    locate: Locate,
+    #[serde(default = "yes")]
+    d3dcompiler: bool,
+    #[serde(default)]
+    gposingway: bool,
+    #[serde(default)]
+    repos: Vec<RepoEntry>,
+    #[serde(default)]
+    reshade_ini: BTreeMap<String, BTreeMap<String, Scalar>>,
+    #[serde(default)]
+    hooks: Hooks,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A repo in a game's file: `owner/repo` (or a GitHub URL), or that as
+/// `url` with a `name` and `branch`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RepoEntry {
+    Url(String),
+    Full {
+        url: String,
+        name: Option<String>,
+        branch: Option<String>,
+    },
+}
+
+/// An ini value, which YAML may read as a number or a boolean.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Scalar {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+}
+
+impl Scalar {
+    fn to_ini(&self) -> String {
+        match self {
+            // ReShade writes booleans as 1 and 0.
+            Scalar::Bool(value) => if *value { "1" } else { "0" }.to_owned(),
+            Scalar::Int(value) => value.to_string(),
+            Scalar::Float(value) => value.to_string(),
+            Scalar::Text(value) => value.clone(),
+        }
+    }
+}
+
+impl RawConfig {
+    fn into_config(self, id: &str, file: &Path) -> Result<GameConfig> {
+        if self.name.trim().is_empty() {
+            bail!("`name` is empty");
+        }
+        if self.exe.is_absolute() || self.exe.file_name().is_none() {
+            bail!(
+                "`exe` should be the exe's path inside the game's folder, like game/game.exe, not {}",
+                self.exe.display()
+            );
+        }
+        let locate = self.locate.checked()?;
+
+        let mut repos: Vec<Repo> = Vec::new();
+        for entry in self.repos {
+            let repo = match entry {
+                RepoEntry::Url(url) => Repo::new(&url, None, None)?,
+                RepoEntry::Full { url, name, branch } => {
+                    Repo::new(&url, name.as_deref(), branch.as_deref())?
+                }
+            };
+            if repos.iter().any(|other| other.name == repo.name) {
+                bail!(
+                    "two repos are called {}; give one a different `name`",
+                    repo.name
+                );
+            }
+            repos.push(repo);
+        }
+
+        let reshade_ini = self
+            .reshade_ini
+            .into_iter()
+            .flat_map(|(section, keys)| {
+                keys.into_iter().map(move |(key, value)| IniSetting {
+                    section: section.clone(),
+                    key,
+                    value: value.to_ini(),
+                })
+            })
+            .collect();
+
+        Ok(GameConfig {
+            id: id.to_owned(),
+            file: file.to_path_buf(),
+            name: self.name,
+            exe: self.exe,
+            locate,
+            d3dcompiler: self.d3dcompiler,
+            gposingway: self.gposingway,
+            repos,
+            reshade_ini,
+            hooks: self.hooks,
+        })
+    }
+}
+
+impl Locate {
+    /// Checks that it uses exactly one way, and expands `~` in its paths.
+    fn checked(self) -> Result<Self> {
+        let ways = [
+            self.steam.is_some(),
+            self.install_dir.is_some(),
+            self.script.is_some(),
+        ];
+        match ways.iter().filter(|&&way| way).count() {
+            1 => {}
+            0 => bail!("`locate` needs one of `steam`, `install_dir` or `script`"),
+            _ => bail!("`locate` takes only one of `steam`, `install_dir` or `script`"),
+        }
+        if self.install_dir.is_some() && self.prefix.is_none() {
+            bail!("`locate` has an `install_dir` but no `prefix`");
+        }
+        Ok(Locate {
+            install_dir: self.install_dir.map(|dir| expand_home(&dir)),
+            prefix: self.prefix.map(|dir| expand_home(&dir)),
+            ..self
+        })
+    }
+
+    /// How the game is found, for messages.
+    pub fn describe(&self) -> String {
+        if let Some(app_id) = self.steam {
+            format!("Steam app {app_id}")
+        } else if let Some(dir) = &self.install_dir {
+            dir.display().to_string()
+        } else {
+            "script".to_owned()
+        }
+    }
+}
+
+/// `~/x` as a path in the home folder.
+fn expand_home(path: &Path) -> PathBuf {
+    match (path.strip_prefix("~"), dirs::home_dir()) {
+        (Ok(rest), Some(home)) => home.join(rest),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Every game lzshade looks after, by id. A file that can't be read is kept
+/// as its error, so one broken file only stops commands for that game.
+#[derive(Debug, Clone, Default)]
+pub struct Games {
+    pub games: BTreeMap<String, GameConfig>,
+    pub broken: BTreeMap<String, String>,
+}
+
+impl Games {
+    /// Reads every game's file, moving older settings files over first.
+    pub fn load() -> Result<Self> {
+        let dir = paths::games_dir()?;
+        if !dir.exists() {
+            migrate(&dir)?;
+        }
+        let mut games = Games::default();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(games),
+            Err(err) => return Err(err).with_context(|| format!("reading {}", dir.display())),
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(id) = game_file_id(&path) else {
+                continue;
+            };
+            if !is_valid_id(id) {
+                games.broken.insert(
+                    id.to_owned(),
+                    format!(
+                        "{} isn't a usable game id; rename the file using lower-case letters, digits, '-' and '_'",
+                        path.display()
+                    ),
+                );
+                continue;
+            }
+            let loaded = fs::read_to_string(&path)
+                .with_context(|| format!("reading {}", path.display()))
+                .and_then(|text| GameConfig::parse(id, &path, &text));
+            match loaded {
+                Ok(config) => {
+                    games.games.insert(id.to_owned(), config);
+                }
+                Err(err) => {
+                    games.broken.insert(id.to_owned(), format!("{err:#}"));
+                }
+            }
+        }
+        Ok(games)
+    }
+
+    pub fn get(&self, id: &str) -> Result<&GameConfig> {
+        if let Some(config) = self.games.get(id) {
+            return Ok(config);
+        }
+        if let Some(err) = self.broken.get(id) {
+            bail!("{err}");
+        }
+        bail!("lzshade doesn't know a game called {id:?}; `lzshade game list` shows them")
+    }
+
+    /// Every id, readable or not.
+    pub fn ids(&self) -> Vec<&str> {
+        let mut ids: Vec<&str> = self
+            .games
+            .keys()
+            .chain(self.broken.keys())
+            .map(String::as_str)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+}
+
+/// The id of a `<id>.yaml` (or `.yml`) file.
+fn game_file_id(path: &Path) -> Option<&str> {
+    let extension = path.extension()?.to_str()?;
+    if !matches!(extension, "yaml" | "yml") || !path.is_file() {
+        return None;
+    }
+    path.file_stem()?.to_str()
+}
+
+/// Where the file for `id` goes.
+pub fn file_path(id: &str) -> Result<PathBuf> {
+    Ok(paths::games_dir()?.join(format!("{id}.yaml")))
+}
+
+/// Saves a new game's file. It's read back first, so a broken file is
+/// never written.
+pub fn create(id: &str, text: &str) -> Result<GameConfig> {
+    if !is_valid_id(id) {
+        bail!("{id:?} can't be a game id; use up to 32 lower-case letters, digits, '-' and '_'");
+    }
+    let path = file_path(id)?;
+    let games = Games::load()?;
+    if let Ok(existing) = games.get(id) {
+        bail!(
+            "there's already a game called {id} ({}, in {})",
+            existing.name,
+            existing.file.display()
+        );
+    }
+    if games.broken.contains_key(id) || path.exists() {
+        bail!("{} already exists", path.display());
+    }
+    let config = GameConfig::parse(id, &path, text)?;
+    let dir = path.parent().context("games folder has no parent")?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    fsutil::write_atomic(&path, text.as_bytes())?;
+    Ok(config)
+}
+
+/// Deletes a game's file.
+pub fn remove(config: &GameConfig) -> Result<()> {
+    fs::remove_file(&config.file).with_context(|| format!("removing {}", config.file.display()))
+}
+
+/// Replaces the `repos:` list in a game's file, keeping the rest of the
+/// file (comments and all) as it is.
+pub fn set_repos(config: &GameConfig, repos: &[Repo]) -> Result<()> {
+    let text = fs::read_to_string(&config.file)
+        .with_context(|| format!("reading {}", config.file.display()))?;
+    let updated = replace_top_level(&text, "repos", &repos_yaml(repos));
+    let check = GameConfig::parse(&config.id, &config.file, &updated);
+    match check {
+        Ok(check) if check.repos == repos => {}
+        _ => bail!(
+            "couldn't update the repos in {}; edit its `repos:` list by hand",
+            config.file.display()
+        ),
+    }
+    fsutil::write_atomic(&config.file, updated.as_bytes())
+}
+
+/// `text` with the top-level `key:` and everything indented under it (or
+/// listed under it) replaced by `block`, or with `block` added at the end
+/// if there's no such key.
+fn replace_top_level(text: &str, key: &str, block: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let is_key = |line: &str| {
+        line.strip_prefix(key)
+            .is_some_and(|rest| rest.starts_with(':'))
+    };
+    let Some(start) = lines.iter().position(|line| is_key(line)) else {
+        let mut out = text.trim_end().to_owned();
+        out.push_str("\n\n");
+        out.push_str(block);
+        return out;
+    };
+    // The block runs until the next line that starts at the left edge and
+    // isn't a list item (YAML lets those sit at the key's own indent).
+    let mut end = start + 1;
+    while end < lines.len() {
+        let line = lines[end];
+        let continues = line.trim().is_empty()
+            || line.starts_with([' ', '\t'])
+            || (line.starts_with('-') && !line.starts_with("---"));
+        if !continues {
+            break;
+        }
+        end += 1;
+    }
+    // Blank lines before what follows stay with what follows.
+    while end > start + 1 && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    let mut out: Vec<&str> = lines[..start].to_vec();
+    out.extend(block.trim_end().lines());
+    out.extend(&lines[end..]);
+    let mut out = out.join("\n");
+    out.push('\n');
+    out
+}
+
+/// The `repos:` list as YAML.
+fn repos_yaml(repos: &[Repo]) -> String {
+    if repos.is_empty() {
+        return "repos: []\n".to_owned();
+    }
+    let mut out = String::from("repos:\n");
+    for repo in repos {
+        let short = format!("{}/{}", repo.owner, repo.repo);
+        let default_name = Repo::new(&short, None, None)
+            .map(|plain| plain.name)
+            .unwrap_or_default();
+        if repo.name == default_name && repo.branch.is_none() {
+            out.push_str(&format!("  - {}\n", yaml_str(&short)));
+            continue;
+        }
+        out.push_str(&format!("  - url: {}\n", yaml_str(&short)));
+        if repo.name != default_name {
+            out.push_str(&format!("    name: {}\n", yaml_str(&repo.name)));
+        }
+        if let Some(branch) = &repo.branch {
+            out.push_str(&format!("    branch: {}\n", yaml_str(branch)));
+        }
+    }
+    out
+}
+
+/// `value` as a YAML scalar: as it is when that's safe, quoted otherwise.
+pub fn yaml_str(value: &str) -> String {
+    let plain = value
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ' '))
+        && !value.ends_with(' ')
+        && !matches!(
+            value.to_ascii_lowercase().as_str(),
+            "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "~"
+        )
+        && value.parse::<f64>().is_err();
+    if plain {
+        value.to_owned()
+    } else {
+        // A JSON string is also a valid YAML double-quoted string.
+        serde_json::to_string(value).unwrap_or_default()
+    }
+}
+
+/// The help at the end of every game file lzshade writes.
+const MORE_SETTINGS: &str = "\
+# More that can go in a game's file (see lzshade's README):
+#
+# d3dcompiler: false    # leave the prefix's d3dcompiler_47.dll alone
+# gposingway: true      # gposingway's shaders and presets (made for FFXIV)
+#
+# reshade_ini:          # ReShade.ini settings, filled in when missing
+#   GENERAL:
+#     PerformanceMode: 1
+#
+# hooks:                # shell scripts, run in the game folder
+#   before_update: ...  # before lzshade changes the game's files
+#   after_update: ...   # after it has
+#   on_launch: ...      # each game start, before ReShade loads shaders
+#   after_uninstall: ...
+";
+
+/// The file for a game added from Steam.
+pub fn steam_file(name: &str, app_id: u32, exe: &Path, repos: &[Repo], gposingway: bool) -> String {
+    let exe = exe.to_string_lossy().replace('\\', "/");
+    let mut text = format!(
+        "# lzshade's settings for {name}.\n\
+         #\n\
+         # lzshade reads every .yaml file in this folder, one per game, and the\n\
+         # file's name is the game's id (`lzshade --game <id> ...`).\n\
+         \n\
+         name: {}\n\
+         \n\
+         # The game's exe, relative to its folder. ReShade goes next to it, as\n\
+         # dxgi.dll.\n\
+         exe: {}\n\
+         \n\
+         # Steam finds the game's folder, and the Wine prefix is Proton's, which\n\
+         # exists once the game has been started from Steam.\n\
+         locate:\n\
+         \x20 steam: {app_id}\n\
+         \n",
+        yaml_str(name),
+        yaml_str(&exe),
+    );
+    if gposingway {
+        text.push_str("gposingway: true\n\n");
+    }
+    text.push_str("# Shader repositories from GitHub; `lzshade repo add` adds to this.\n");
+    text.push_str(&repos_yaml(repos));
+    text.push('\n');
+    text.push_str(MORE_SETTINGS);
+    text
+}
+
+/// The shader set a game added from Steam starts with: ReShade's standard
+/// effects and the headers other effects include, the same set ReShade's own
+/// installer picks by default.
+pub fn standard_repos() -> Vec<Repo> {
+    vec![
+        Repo::new("crosire/reshade-shaders", None, None)
+            .expect("the standard shader repository is a valid GitHub repository"),
+    ]
+}
+
+/// Moves settings from before game files existed into them, once: the
+/// `games.json` of the first multi-game lzshade, or before that FFXIV's
+/// `repos.json` and its install record. Afterwards the games folder exists,
+/// so this doesn't run again.
+///
+/// The old files stay where they are: the copy of lzshade the add-on runs
+/// at game start may still be an older one that reads them, until the next
+/// `install` or `update` refreshes it.
+fn migrate(dir: &Path) -> Result<()> {
+    #[derive(Deserialize)]
+    struct OldGames {
+        #[serde(default)]
+        games: BTreeMap<String, OldGame>,
+    }
+    #[derive(Deserialize)]
+    struct OldGame {
+        name: String,
+        launcher: OldLauncher,
+        exe: PathBuf,
+        #[serde(default)]
+        gposingway: bool,
+        #[serde(default)]
+        repos: Vec<Repo>,
+    }
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "kebab-case")]
+    enum OldLauncher {
+        Xivlauncher,
+        Steam { app_id: u32 },
+    }
+    #[derive(Deserialize)]
+    struct OldRepos {
+        #[serde(default)]
+        repos: Vec<Repo>,
+    }
+    /// The only game lzshade looked after before games.json.
+    const FIRST_GAME: &str = "ffxiv";
+    let ffxiv = || template(FIRST_GAME).expect("lzshade ships FFXIV's file");
+
+    let games_json = paths::legacy_games_file()?;
+    let repos_json = paths::repos_file()?;
+    let mut files: Vec<(String, String)> = Vec::new();
+    if let Some(text) = read_if_exists(&games_json)? {
+        let old: OldGames = serde_json::from_str(&text)
+            .with_context(|| format!("parsing {}", games_json.display()))?;
+        for (id, game) in old.games {
+            let text = match game.launcher {
+                OldLauncher::Xivlauncher => {
+                    replace_top_level(ffxiv(), "repos", &repos_yaml(&game.repos))
+                }
+                OldLauncher::Steam { app_id } => {
+                    steam_file(&game.name, app_id, &game.exe, &game.repos, game.gposingway)
+                }
+            };
+            files.push((id, text));
+        }
+    } else if let Some(text) = read_if_exists(&repos_json)? {
+        let old: OldRepos = serde_json::from_str(&text)
+            .with_context(|| format!("parsing {}", repos_json.display()))?;
+        files.push((
+            FIRST_GAME.to_owned(),
+            replace_top_level(ffxiv(), "repos", &repos_yaml(&old.repos)),
+        ));
+    } else if State::load(FIRST_GAME)?.game_dir.is_some() {
+        files.push((FIRST_GAME.to_owned(), ffxiv().to_owned()));
+    }
+
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    for (id, text) in &files {
+        let path = dir.join(format!("{id}.yaml"));
+        GameConfig::parse(id, &path, text)
+            .with_context(|| format!("moving {id}'s settings to {}", path.display()))?;
+        fsutil::write_atomic(&path, text.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn read_if_exists(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Game ids go on the command line and into file names, so only plain ones.
+pub fn is_valid_id(id: &str) -> bool {
+    (1..=32).contains(&id.len())
+        && id.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+/// Which graphics API an exe uses, going by the DLLs it imports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GraphicsApi {
+    /// Direct3D 10, 11 or 12, which ReShade hooks as `dxgi.dll`.
+    Dxgi,
+    D3d9,
+    OpenGl,
+    Vulkan,
+    /// None of them: the game loads its renderer some other way.
+    Unknown,
+}
+
+impl GraphicsApi {
+    pub fn of(imports: &[String]) -> Self {
+        let has = |names: &[&str]| imports.iter().any(|dll| names.contains(&dll.as_str()));
+        if has(&[
+            "dxgi.dll",
+            "d3d11.dll",
+            "d3d12.dll",
+            "d3d10.dll",
+            "d3d10_1.dll",
+        ]) {
+            GraphicsApi::Dxgi
+        } else if has(&["d3d9.dll"]) {
+            GraphicsApi::D3d9
+        } else if has(&["vulkan-1.dll"]) {
+            GraphicsApi::Vulkan
+        } else if has(&["opengl32.dll"]) {
+            GraphicsApi::OpenGl
+        } else {
+            GraphicsApi::Unknown
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            GraphicsApi::Dxgi => "Direct3D 10/11/12",
+            GraphicsApi::D3d9 => "Direct3D 9",
+            GraphicsApi::OpenGl => "OpenGL",
+            GraphicsApi::Vulkan => "Vulkan",
+            GraphicsApi::Unknown => "unknown",
+        }
+    }
+}
+
+/// An exe found in a game's folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExeCandidate {
+    /// Relative to the install folder.
+    pub path: PathBuf,
+    pub api: GraphicsApi,
+}
+
+/// How deep under the install folder to look for the exe. Unreal Engine
+/// games keep theirs at `<Project>/Binaries/Win64`.
+const EXE_SEARCH_DEPTH: usize = 4;
+
+/// Exes that come with games but aren't them.
+fn is_helper_exe(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [
+        "crash",
+        "launcher",
+        "unins",
+        "redist",
+        "setup",
+        "helper",
+        "update",
+        "report",
+        "dxwebsetup",
+        "vc_",
+        "easyanticheat",
+        "battleye",
+    ]
+    .iter()
+    .any(|part| name.contains(part))
+}
+
+/// Every exe under the install folder that could be the game, with the
+/// graphics API it imports.
+pub fn exe_candidates(install_dir: &Path) -> Vec<ExeCandidate> {
+    let mut found = Vec::new();
+    let mut dirs = vec![(install_dir.to_path_buf(), 0)];
+    while let Some((dir, depth)) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if depth < EXE_SEARCH_DEPTH {
+                    dirs.push((path, depth + 1));
+                }
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !kind.is_file()
+                || !name.to_ascii_lowercase().ends_with(".exe")
+                || is_helper_exe(&name)
+            {
+                continue;
+            }
+            let Ok(imports) = pe::imports(&path) else {
+                continue;
+            };
+            let Ok(relative) = path.strip_prefix(install_dir) else {
+                continue;
+            };
+            found.push(ExeCandidate {
+                path: relative.to_path_buf(),
+                api: GraphicsApi::of(&imports),
+            });
+        }
+    }
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    found
+}
+
+/// Picks the game's exe: the one that imports Direct3D 10–12, if exactly one does.
+pub fn find_exe(game: &SteamGame) -> Result<PathBuf> {
+    let candidates = exe_candidates(&game.install_dir);
+    let dxgi: Vec<&ExeCandidate> = candidates
+        .iter()
+        .filter(|exe| exe.api == GraphicsApi::Dxgi)
+        .collect();
+    match dxgi.as_slice() {
+        [exe] => Ok(exe.path.clone()),
+        [] if candidates.is_empty() => bail!(
+            "found no .exe in {}; pass --exe with the game's exe",
+            game.install_dir.display()
+        ),
+        [] => bail!(
+            "none of the exes in {} use Direct3D 10–12 directly:\n{}\npass --exe with the game's exe",
+            game.install_dir.display(),
+            list(&candidates)
+        ),
+        _ => bail!(
+            "more than one exe in {} could be the game:\n{}\npass --exe with the right one",
+            game.install_dir.display(),
+            list(&candidates)
+        ),
+    }
+}
+
+fn list(candidates: &[ExeCandidate]) -> String {
+    candidates
+        .iter()
+        .map(|exe| format!("  {} ({})", exe.path.display(), exe.api.describe()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Checks an exe given with `--exe`: that it's there, inside the install
+/// folder, and not a graphics API lzshade can't install ReShade for.
+/// Returns the path relative to the install folder and its API.
+pub fn check_exe(game: &SteamGame, exe: &Path) -> Result<(PathBuf, GraphicsApi)> {
+    let full = if exe.is_absolute() {
+        exe.to_path_buf()
+    } else {
+        game.install_dir.join(exe)
+    };
+    if !full.is_file() {
+        bail!("{} doesn't exist", full.display());
+    }
+    let relative = full
+        .canonicalize()
+        .ok()
+        .and_then(|full| {
+            let base = game.install_dir.canonicalize().ok()?;
+            full.strip_prefix(base).ok().map(Path::to_path_buf)
+        })
+        .with_context(|| {
+            format!(
+                "{} isn't inside the game's folder, {}",
+                full.display(),
+                game.install_dir.display()
+            )
+        })?;
+    let imports = pe::imports(&full)
+        .with_context(|| format!("{} isn't a Windows program", full.display()))?;
+    let api = GraphicsApi::of(&imports);
+    if matches!(
+        api,
+        GraphicsApi::D3d9 | GraphicsApi::OpenGl | GraphicsApi::Vulkan
+    ) {
+        bail!(
+            "{} uses {}; lzshade only installs ReShade for Direct3D 10, 11 and 12 games so far",
+            relative.display(),
+            api.describe()
+        );
+    }
+    Ok((relative, api))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<GameConfig> {
+        GameConfig::parse("test", Path::new("test.yaml"), text)
+    }
+
+    #[test]
+    fn checks_ids() {
+        for good in ["ffxiv", "relink", "gbf-relink", "game_2", "7days"] {
+            assert!(is_valid_id(good), "{good:?} should be fine");
+        }
+        for bad in [
+            "",
+            "Relink",
+            "-x",
+            "_x",
+            "a b",
+            "a/b",
+            "../x",
+            &"x".repeat(33),
+        ] {
+            assert!(!is_valid_id(bad), "{bad:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn ffxiv_template_reads() {
+        let ffxiv = parse(template("ffxiv").unwrap()).unwrap();
+        assert_eq!(ffxiv.exe_name(), "ffxiv_dx11.exe");
+        assert_eq!(
+            ffxiv.game_dir_in(Path::new("/games/FFXIV")),
+            Path::new("/games/FFXIV/game")
+        );
+        assert!(ffxiv.gposingway);
+        assert!(ffxiv.d3dcompiler);
+        assert!(ffxiv.locate.script.is_some());
+        assert!(ffxiv.repos.is_empty());
+    }
+
+    #[test]
+    fn reads_every_setting() {
+        let config = parse(
+            r#"
+name: Some Game
+exe: Binaries/Win64/Game.exe
+locate:
+  install_dir: ~/Games/some-game
+  prefix: ~/Games/some-game/pfx
+d3dcompiler: false
+repos:
+  - crosire/reshade-shaders
+  - url: https://github.com/CeeJayDK/SweetFX
+    name: sfx
+    branch: master
+reshade_ini:
+  GENERAL:
+    PerformanceMode: true
+    PreprocessorDefinitions: RESHADE_DEPTH_INPUT_IS_REVERSED=1
+  DEPTH:
+    DepthCopyAtClearIndex: 2
+hooks:
+  on_launch: echo hi
+"#,
+        )
+        .unwrap();
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(config.name, "Some Game");
+        assert_eq!(config.exe_name(), "Game.exe");
+        assert_eq!(
+            config.locate.install_dir.as_deref(),
+            Some(home.join("Games/some-game").as_path())
+        );
+        assert!(!config.d3dcompiler);
+        assert!(!config.gposingway);
+        assert_eq!(config.repos[0].name, "reshade-shaders");
+        assert_eq!(config.repos[1].name, "sfx");
+        assert_eq!(config.repos[1].branch.as_deref(), Some("master"));
+        let ini: Vec<_> = config
+            .reshade_ini
+            .iter()
+            .map(|s| format!("{}.{}={}", s.section, s.key, s.value))
+            .collect();
+        assert_eq!(
+            ini,
+            [
+                "DEPTH.DepthCopyAtClearIndex=2",
+                "GENERAL.PerformanceMode=1",
+                "GENERAL.PreprocessorDefinitions=RESHADE_DEPTH_INPUT_IS_REVERSED=1",
+            ]
+        );
+        assert_eq!(config.hooks.on_launch.as_deref(), Some("echo hi"));
+    }
+
+    #[test]
+    fn refuses_mistakes() {
+        let base = "name: G\nexe: g.exe\n";
+        for (extra, why) in [
+            ("locate: {}\n", "one of"),
+            ("locate: {steam: 1, script: x}\n", "only one"),
+            ("locate: {install_dir: /g}\n", "no `prefix`"),
+            ("locate: {steam: 1}\ngposingwya: true\n", "gposingwya"),
+            ("locate: {steam: 1}\nhooks: {on_start: x}\n", "on_start"),
+            ("locate: {steam: 1}\nrepos: [gitlab.com/a/b]\n", "GitHub"),
+            ("locate: {steam: 1}\nrepos: [a/b, c/b]\n", "two repos"),
+        ] {
+            let err = format!("{:#}", parse(&format!("{base}{extra}")).unwrap_err());
+            assert!(err.contains(why), "{extra:?} gave {err:?}");
+        }
+        let err = format!(
+            "{:#}",
+            parse("name: G\nexe: /abs/g.exe\nlocate: {steam: 1}\n").unwrap_err()
+        );
+        assert!(err.contains("inside the game's folder"), "{err}");
+    }
+
+    #[test]
+    fn steam_files_read_back() {
+        let text = steam_file(
+            "Granblue Fantasy: Relink",
+            881020,
+            Path::new("granblue_fantasy_relink.exe"),
+            &standard_repos(),
+            false,
+        );
+        let config = parse(&text).unwrap();
+        assert_eq!(config.name, "Granblue Fantasy: Relink");
+        assert_eq!(config.locate.steam, Some(881020));
+        assert_eq!(config.repos, standard_repos());
+        assert!(text.contains("# hooks:"));
+    }
+
+    #[test]
+    fn replaces_only_the_repos_list() {
+        let text = "\
+# top comment
+name: G
+repos:
+  # a comment in the list
+  - a/b
+- c/d
+
+# about hooks
+hooks:
+  on_launch: echo
+";
+        let out = replace_top_level(text, "repos", "repos:\n  - x/y\n");
+        assert_eq!(
+            out,
+            "# top comment\nname: G\nrepos:\n  - x/y\n\n# about hooks\nhooks:\n  on_launch: echo\n"
+        );
+        let added = replace_top_level("name: G\n", "repos", "repos: []\n");
+        assert_eq!(added, "name: G\n\nrepos: []\n");
+    }
+
+    #[test]
+    fn repo_lists_round_trip() {
+        let repos = vec![
+            Repo::new("crosire/reshade-shaders", None, None).unwrap(),
+            Repo::new("CeeJayDK/SweetFX", Some("sfx"), None).unwrap(),
+            Repo::new("a/b", None, Some("dev")).unwrap(),
+        ];
+        let text = format!(
+            "name: G\nexe: g.exe\nlocate: {{steam: 1}}\n{}",
+            repos_yaml(&repos)
+        );
+        assert_eq!(parse(&text).unwrap().repos, repos);
+    }
+
+    #[test]
+    fn quotes_only_when_needed() {
+        assert_eq!(
+            yaml_str("crosire/reshade-shaders"),
+            "crosire/reshade-shaders"
+        );
+        assert_eq!(
+            yaml_str("Granblue Fantasy: Relink"),
+            "\"Granblue Fantasy: Relink\""
+        );
+        assert_eq!(yaml_str("yes"), "\"yes\"");
+        assert_eq!(yaml_str("1.5"), "\"1.5\"");
+        assert_eq!(yaml_str("#x"), "\"#x\"");
+    }
+
+    #[test]
+    fn tells_graphics_apis_apart() {
+        let api = |dlls: &[&str]| {
+            GraphicsApi::of(&dlls.iter().map(|d| d.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(api(&["kernel32.dll", "d3d11.dll"]), GraphicsApi::Dxgi);
+        assert_eq!(api(&["d3d12.dll", "vulkan-1.dll"]), GraphicsApi::Dxgi);
+        assert_eq!(api(&["d3d9.dll"]), GraphicsApi::D3d9);
+        assert_eq!(api(&["opengl32.dll"]), GraphicsApi::OpenGl);
+        assert_eq!(api(&["vulkan-1.dll", "opengl32.dll"]), GraphicsApi::Vulkan);
+        assert_eq!(api(&["kernel32.dll"]), GraphicsApi::Unknown);
+    }
+
+    #[test]
+    fn skips_helper_exes() {
+        assert!(is_helper_exe("UnityCrashHandler64.exe"));
+        assert!(is_helper_exe("CrashReportClient.exe"));
+        assert!(is_helper_exe("unins000.exe"));
+        assert!(!is_helper_exe("granblue_fantasy_relink.exe"));
+        assert!(!is_helper_exe("ffxiv_dx11.exe"));
+    }
+}

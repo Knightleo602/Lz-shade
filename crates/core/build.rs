@@ -34,6 +34,13 @@ fn main() {
     let out = out_dir.join("lzshade.addon64");
     let status = Command::new(&compiler)
         .args(["-std=c++20", "-O2", "-Wall", "-shared", "-s"])
+        // Each function and variable in its own section, so the linker can
+        // drop whatever nothing uses, from the add-on and the static runtime.
+        .args([
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-Wl,--gc-sections",
+        ])
         // ReShade's headers use MSVC's novtable, which g++ doesn't know.
         .arg("-Wno-attributes")
         // No mingw runtime DLLs to ship next to the game.
