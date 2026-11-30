@@ -10,7 +10,6 @@ use anyhow::{Result, bail};
 
 use crate::d3dcompiler::{self, Removal};
 use crate::game::GameInstall;
-use crate::gposingway::PACK_DIRS;
 use crate::hooks::{self, Hook};
 use crate::report::Reporter;
 use crate::reshade::{self, Installed};
@@ -18,7 +17,7 @@ use crate::state::State;
 use crate::{addon, fsutil, paths, platform, repos};
 
 /// ReShade's files in the game folder, including ones ReShade writes itself.
-/// gposingway's folders are added for games that get it. Screenshots are
+/// The game's packs' folders are added to these. Screenshots are
 /// deliberately not here.
 const GAME_FILES: [&str; 6] = [
     reshade::DLL_NAME,
@@ -72,8 +71,15 @@ pub fn plan(install: &GameInstall, options: &Options) -> Result<Plan> {
     // Without a record of installing here, these could be someone else's
     // ReShade setup, so they're only touched after an lzshade install.
     if installed_here {
-        let pack_dirs: &[&str] = if install.gposingway { &PACK_DIRS } else { &[] };
-        for &name in GAME_FILES.iter().chain(pack_dirs) {
+        let mut names: Vec<&str> = GAME_FILES.to_vec();
+        for pack in &install.packs {
+            for name in pack.folders.iter().chain(&pack.if_missing) {
+                if !names.contains(&name.as_str()) {
+                    names.push(name);
+                }
+            }
+        }
+        for name in names {
             let path = game_dir.join(name);
             if path.symlink_metadata().is_err() {
                 continue;

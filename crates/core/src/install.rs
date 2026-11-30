@@ -1,12 +1,12 @@
 //! `lzshade install` and `lzshade update`: d3dcompiler_47, ReShade and the
-//! shaders (the gposingway pack where a game's file asks for it, and each
-//! game's extra repositories), plus the ReShade.ini settings and hooks from
-//! the game's file.
+//! shaders (each pack and extra repository in the game's file), plus the
+//! ReShade.ini settings and hooks from the game's file.
 //!
 //! Both work in two steps. [`plan`] compares what's installed with the
-//! latest versions, which only fetches reshade.me's front page, gposingway's
-//! definitions file and each repo's latest commit. [`apply`] then downloads what's needed and
-//! changes the game folder. `lzshade update --check` stops after the plan.
+//! latest versions, which only fetches reshade.me's front page, runs each
+//! pack's check script and asks GitHub for each repo's latest commit.
+//! [`apply`] then downloads what's needed and changes the game folder.
+//! `lzshade update --check` stops after the plan.
 //!
 //! When the add-on runs an update as the game starts, [`Plan::defer_uncached`]
 //! holds back anything that would need a download, [`download`] fetches it
@@ -20,8 +20,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::game::GameInstall;
 use crate::games::IniSetting;
-use crate::gposingway::{self, Definitions, PACK_DIRS};
 use crate::hooks::{self, Hook};
+use crate::packs::{self, Pack, Release};
 use crate::report::Reporter;
 use crate::repos::{self, Repo};
 use crate::reshade::{self, Installed};
@@ -43,7 +43,7 @@ pub enum ReshadeChoice {
 
 #[derive(Debug, Default, Clone)]
 pub struct Options {
-    /// Reinstall ReShade and gposingway even if they're up to date.
+    /// Reinstall ReShade, the packs and the repos even if they're up to date.
     pub force: bool,
     pub reshade: ReshadeChoice,
 }
@@ -83,13 +83,8 @@ pub struct Plan {
     /// The latest version on reshade.me, when it was looked up.
     pub reshade_latest: Option<String>,
     pub reshade: Action,
-    /// Whether this game gets the gposingway pack. Without it the
-    /// gposingway fields are empty and always `Keep`.
-    pub uses_gposingway: bool,
-    pub gposingway_version: String,
-    pub gposingway: Action,
-    /// There's no ReShade.ini, so gposingway's will be written.
-    pub write_ini: bool,
+    /// The game file's shader packs, in its order.
+    pub packs: Vec<PackPlan>,
     /// lzshade's ReShade add-on, the copy of lzshade it runs and its
     /// settings in ReShade.ini.
     pub addon: Action,
@@ -102,7 +97,26 @@ pub struct Plan {
     pub repo_search_paths: bool,
     /// Settings from the game's file that ReShade.ini doesn't have yet.
     pub reshade_ini: Vec<IniSetting>,
-    defs: Option<Definitions>,
+}
+
+/// What one shader pack needs.
+#[derive(Debug, Clone)]
+pub struct PackPlan {
+    pub pack: Pack,
+    /// The latest release, or `None` when its check script failed.
+    pub release: Option<Release>,
+    pub action: Action,
+    /// Its `if_missing` files the game folder doesn't have.
+    pub missing_files: Vec<String>,
+    /// Why the pack couldn't be checked. It's left as it is meanwhile.
+    pub error: Option<String>,
+}
+
+impl PackPlan {
+    /// Whether applying the plan downloads and installs from this pack.
+    pub fn is_needed(&self) -> bool {
+        self.release.is_some() && (self.action.is_needed() || !self.missing_files.is_empty())
+    }
 }
 
 /// What one extra shader repository needs.
@@ -120,8 +134,7 @@ impl Plan {
     pub fn is_up_to_date(&self) -> bool {
         !self.d3dcompiler.is_needed()
             && !self.reshade.is_needed()
-            && !self.gposingway.is_needed()
-            && !self.write_ini
+            && self.packs.iter().all(|pack| !pack.is_needed())
             && !self.addon.is_needed()
             && !self.repo_search_paths
             && self.reshade_ini.is_empty()
@@ -135,8 +148,10 @@ impl Plan {
         if self.addon.is_needed() {
             changes.push("addon".to_owned());
         }
-        if self.gposingway.is_needed() {
-            changes.push("gposingway".to_owned());
+        for pack in &self.packs {
+            if pack.is_needed() {
+                changes.push(format!("pack:{}", pack.pack.name));
+            }
         }
         for repo in &self.repos {
             if repo.action.is_needed() && repo.commit.is_some() {
@@ -149,7 +164,7 @@ impl Plan {
         if self.d3dcompiler.is_needed() {
             changes.push("d3dcompiler".to_owned());
         }
-        if self.write_ini || self.repo_search_paths || !self.reshade_ini.is_empty() {
+        if self.repo_search_paths || !self.reshade_ini.is_empty() {
             changes.push("reshade.ini".to_owned());
         }
         changes
@@ -168,13 +183,14 @@ impl Plan {
             self.reshade = Action::Keep;
             deferred.push(format!("ReShade {}", self.reshade_version));
         }
-        if let Some(defs) = &self.defs
-            && (self.gposingway.is_needed() || self.write_ini)
-            && !gposingway::is_package_cached(defs)
-        {
-            self.gposingway = Action::Keep;
-            self.write_ini = false;
-            deferred.push(format!("gposingway {}", self.gposingway_version));
+        for plan in &mut self.packs {
+            if let (true, Some(release)) = (plan.is_needed(), &plan.release)
+                && !packs::is_cached(&plan.pack, release)
+            {
+                deferred.push(format!("{} {}", plan.pack.name, release.version));
+                plan.action = Action::Keep;
+                plan.missing_files.clear();
+            }
         }
         for plan in &mut self.repos {
             if let (true, Some(commit)) = (plan.action.is_needed(), &plan.commit)
@@ -238,11 +254,7 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
         );
     }
 
-    reporter.step(if install.gposingway {
-        "Checking the latest ReShade and gposingway versions"
-    } else {
-        "Checking the latest ReShade version"
-    });
+    reporter.step("Checking the latest ReShade version");
     let (reshade_version, reshade_pinned, reshade_latest) =
         match pinned_version(&options.reshade, &state, installed_here) {
             Some(version) => {
@@ -261,11 +273,6 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
                 (latest.clone(), false, Some(latest))
             }
         };
-    let defs = if install.gposingway {
-        Some(gposingway::fetch_definitions()?)
-    } else {
-        None
-    };
 
     let reshade = reshade_action(
         &reshade::installed(&game_dir)?,
@@ -273,19 +280,43 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
         installed_here && state.reshade_version.is_some(),
         options.force,
     );
-    let gposingway = match &defs {
-        Some(defs) => version_action(
-            state
-                .gposingway_version
-                .as_deref()
-                .filter(|_| installed_here),
-            &defs.version,
-            PACK_DIRS.iter().all(|dir| game_dir.join(dir).is_dir()),
-            options.force,
-        ),
-        None => Action::Keep,
-    };
-    let write_ini = defs.is_some() && game_dir.join(reshade::INI_NAME).symlink_metadata().is_err();
+
+    if !install.packs.is_empty() {
+        reporter.step("Checking the shader packs");
+    }
+    let packs: Vec<PackPlan> = install
+        .packs
+        .iter()
+        .cloned()
+        .map(|pack| {
+            let recorded = state
+                .packs
+                .get(&pack.name)
+                .filter(|_| installed_here)
+                .map(String::as_str);
+            match packs::latest(&pack, install) {
+                Ok(release) => PackPlan {
+                    action: version_action(
+                        recorded,
+                        &release.version,
+                        packs::folders_present(&pack, &game_dir),
+                        options.force,
+                    ),
+                    missing_files: packs::missing_files(&pack, &game_dir),
+                    release: Some(release),
+                    error: None,
+                    pack,
+                },
+                Err(err) => PackPlan {
+                    pack,
+                    release: None,
+                    action: Action::Keep,
+                    missing_files: Vec::new(),
+                    error: Some(format!("{err:#}")),
+                },
+            }
+        })
+        .collect();
 
     if !install.repos.is_empty() {
         reporter.step("Checking the shader repositories");
@@ -331,19 +362,12 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
         reshade_pinned,
         reshade_latest,
         reshade,
-        uses_gposingway: defs.is_some(),
-        gposingway_version: defs
-            .as_ref()
-            .map(|defs| defs.version.clone())
-            .unwrap_or_default(),
-        gposingway,
-        write_ini,
+        packs,
         addon: addon::action(&game_dir)?,
         other_prefix,
         repos,
         repo_search_paths,
         reshade_ini,
-        defs,
     })
 }
 
@@ -400,10 +424,10 @@ pub fn download(plan: &Plan, reporter: &dyn Reporter) -> Result<()> {
     if plan.reshade.is_needed() {
         reshade::fetch_dll(&plan.reshade_version, reporter)?;
     }
-    if let Some(defs) = &plan.defs
-        && (plan.gposingway.is_needed() || plan.write_ini)
-    {
-        gposingway::fetch_package(defs, reporter)?;
+    for pack in &plan.packs {
+        if let (true, Some(release)) = (pack.is_needed(), &pack.release) {
+            packs::fetch(&pack.pack, release, reporter)?;
+        }
     }
     for repo in &plan.repos {
         if let (true, Some(commit)) = (repo.action.is_needed(), &repo.commit) {
@@ -416,9 +440,10 @@ pub fn download(plan: &Plan, reporter: &dyn Reporter) -> Result<()> {
 #[derive(Debug, Clone)]
 pub struct Summary {
     pub d3dcompiler: d3dcompiler::Outcome,
-    pub files_extracted: usize,
-    /// Whether gposingway's ReShade.ini was written (false: an existing one was kept).
-    pub wrote_ini: bool,
+    /// Packs installed or updated: name, version and files written.
+    pub packs_installed: Vec<(String, String, usize)>,
+    /// Files packs put in because the game had none: file, then pack.
+    pub files_added: Vec<(String, String)>,
     /// Where replaced files in the game folder were moved.
     pub backup: Option<PathBuf>,
     /// Shader repositories installed or updated, by name.
@@ -434,7 +459,7 @@ pub struct Summary {
 /// Everything is downloaded before the game folder is touched, so a failed
 /// download leaves the current install as it was. Then the game's
 /// `before_update` hook runs, and it goes lzshade's own add-on, the shaders
-/// (gposingway, then extra repos), ReShade.ini settings, then ReShade and its
+/// (packs, then extra repos), ReShade.ini settings, then ReShade and its
 /// compiler, and last the `after_update` hook. At game start the add-on
 /// holds ReShade's first shader load until all of it is done.
 pub fn apply(
@@ -457,12 +482,12 @@ pub fn apply(
     } else {
         None
     };
-    let package = match &plan.defs {
-        Some(defs) if plan.gposingway.is_needed() || plan.write_ini => {
-            Some((gposingway::fetch_package(defs, reporter)?, defs))
+    let mut pack_zips = Vec::new();
+    for pack in &plan.packs {
+        if let (true, Some(release)) = (pack.is_needed(), &pack.release) {
+            pack_zips.push((pack, release, packs::fetch(&pack.pack, release, reporter)?));
         }
-        _ => None,
-    };
+    }
     let mut repo_zips = Vec::new();
     for repo in &plan.repos {
         if let (true, Some(commit)) = (repo.action.is_needed(), &repo.commit) {
@@ -477,10 +502,13 @@ pub fn apply(
 
     let mut backup = None;
 
-    // ReShade.ini first, since the add-on's settings go in it.
-    let mut wrote_ini = false;
-    if let (true, Some((zip, _))) = (plan.write_ini, &package) {
-        wrote_ini = gposingway::write_ini_if_missing(zip, &game_dir)?;
+    // Files packs only add when the game has none (like a ReShade.ini to
+    // start from) go first, since the add-on's settings go in ReShade.ini.
+    let mut files_added = Vec::new();
+    for (pack, _, zip) in &pack_zips {
+        for file in packs::put_if_missing(zip, &game_dir, &pack.missing_files)? {
+            files_added.push((file, pack.pack.name.clone()));
+        }
     }
 
     // lzshade itself: the add-on and the copy of lzshade it runs.
@@ -491,17 +519,27 @@ pub fn apply(
 
     // The shaders. Unpacked aside and swapped in, so being cut short
     // leaves the previous ones in place.
-    let mut files_extracted = 0;
-    if let (true, Some((zip, defs))) = (plan.gposingway.is_needed(), &package) {
+    let mut packs_installed = Vec::new();
+    for (pack, release, zip) in &pack_zips {
+        if !pack.action.is_needed() {
+            continue;
+        }
         let staging = fsutil::fresh_staging(&game_dir)?;
-        files_extracted = gposingway::extract_pack(zip, &staging, defs, reporter)?;
-        fsutil::swap_in(&staging, &game_dir, &PACK_DIRS, &mut backup)?;
+        let files = packs::extract(&pack.pack, release, zip, &staging, reporter)?;
+        let folders: Vec<&str> = pack.pack.folders.iter().map(String::as_str).collect();
+        fsutil::swap_in(&staging, &game_dir, &folders, &mut backup)?;
         fsutil::remove_path(&staging)?;
         // Recorded only once the files are in: a held-back download keeps
         // the old version on record, so the next update still installs it.
-        state.gposingway_version = Some(plan.gposingway_version.clone());
+        state
+            .packs
+            .insert(pack.pack.name.clone(), release.version.clone());
         state.save(&install.id)?;
+        packs_installed.push((pack.pack.name.clone(), release.version.clone(), files));
     }
+    state
+        .packs
+        .retain(|name, _| plan.packs.iter().any(|pack| pack.pack.name == *name));
 
     let mut repos_installed = Vec::new();
     for (repo, commit, zip) in &repo_zips {
@@ -576,8 +614,8 @@ pub fn apply(
 
     Ok(Summary {
         d3dcompiler,
-        files_extracted,
-        wrote_ini,
+        packs_installed,
+        files_added,
         backup,
         repos_installed,
         ini_settings,
@@ -651,7 +689,7 @@ fn reshade_action(found: &Installed, target: &str, installed_before: bool, force
     }
 }
 
-/// For gposingway and shader repos, which have no version inside their
+/// For packs and shader repos, which have no version inside their
 /// files. `recorded`: the version lzshade last installed into this game
 /// folder.
 fn version_action(

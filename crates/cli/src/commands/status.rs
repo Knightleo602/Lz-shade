@@ -61,17 +61,6 @@ fn print_status(status: &Status) {
             Some(DllKind::Missing) => "missing from system32",
         },
     );
-    if install.gposingway {
-        row(
-            "gposingway",
-            &status
-                .gposingway_version
-                .as_deref()
-                .map_or("not installed by lzshade".to_owned(), |v| {
-                    format!("{v} (installed by lzshade)")
-                }),
-        );
-    }
 
     let Some(game) = &status.game else {
         row(
@@ -105,9 +94,15 @@ fn print_status(status: &Status) {
         },
     );
     row("ReShade.ini", present(game.reshade_ini));
-    if install.gposingway {
-        row("shaders", present(game.shaders_dir));
-        row("presets", present(game.presets_dir));
+    for pack in &status.packs {
+        row(
+            &pack.name,
+            &match (&pack.version, pack.present) {
+                (Some(version), true) => format!("{version} (installed by lzshade)"),
+                (Some(version), false) => format!("{version}, but its folders are missing"),
+                (None, _) => "not installed yet".to_owned(),
+            },
+        );
     }
     row(
         "auto-update",

@@ -80,10 +80,6 @@ fn print_summary(summary: &Summary, plan: &uninstall::Plan, install: &GameInstal
         );
     }
 
-    if install.gposingway && game_dir.join("gposingway-screenshots").is_dir() {
-        println!();
-        println!("Screenshots in gposingway-screenshots were left in the game folder.");
-    }
     if !plan.purge_dirs.is_empty() {
         return;
     }

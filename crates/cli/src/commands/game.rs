@@ -3,6 +3,7 @@
 use anyhow::{Result, bail};
 use lzshade_core::game::{self, Overrides};
 use lzshade_core::games::{self, GameConfig, Games, GraphicsApi};
+use lzshade_core::packs;
 use lzshade_core::state::State;
 use lzshade_core::steam::{self, SteamGame};
 
@@ -63,7 +64,14 @@ fn add_from_steam(
         None => (games::find_exe(&game)?, GraphicsApi::Dxgi),
     };
     let name = name.unwrap_or(&game.name);
-    let text = games::steam_file(name, game.app_id, &exe, &games::standard_repos(), false);
+    // A game that gets a shader pack starts on that alone: packs like
+    // gposingway bring ReShade's standard effects, and the repo would load
+    // them a second time.
+    let mut text = games::steam_file(name, game.app_id, &exe, &games::standard_repos());
+    let draft = GameConfig::parse(id, &games::file_path(id)?, &text)?;
+    if !packs::for_game(&draft)?.is_empty() {
+        text = games::steam_file(name, game.app_id, &exe, &[]);
+    }
     let config = games::create(id, &text)?;
 
     println!("Added {} as {id}.", config.name);
@@ -120,8 +128,16 @@ fn describe_new(config: &GameConfig, steam_game: Option<&SteamGame>) {
         }
         Err(err) => row("game folder", &format!("not found yet: {err:#}")),
     }
-    if config.gposingway {
-        row("shaders", "gposingway");
+    match packs::for_game(config) {
+        Ok(found) => {
+            for pack in found {
+                row(
+                    "shaders",
+                    &format!("{} (pack, found for this game)", pack.name),
+                );
+            }
+        }
+        Err(err) => row("packs", &format!("couldn't be read: {err:#}")),
     }
     for repo in &config.repos {
         row("shaders", &format!("{} ({})", repo.name, repo.url()));

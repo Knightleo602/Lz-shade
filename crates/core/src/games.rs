@@ -3,11 +3,13 @@
 //!
 //! A game's file says how to find the game (through Steam, at fixed paths, or
 //! by running a script), which exe ReShade goes next to, and anything
-//! particular to that game: the gposingway pack, extra shader repositories,
-//! ReShade.ini settings, and shell hooks run around updates and as the game
-//! starts. Nothing about any one game is built into lzshade itself; FFXIV's
-//! file ships as a template (`games/ffxiv.yaml`) that `lzshade game add ffxiv`
-//! copies, and other games are added from Steam or written by hand.
+//! particular to that game: extra shader repositories, ReShade.ini settings,
+//! and hooks run around updates and as the game starts. Shader packs (like
+//! gposingway for FFXIV) have files of their own and find their games
+//! themselves; see [`crate::packs`]. Nothing about any one game is built
+//! into lzshade itself; FFXIV's file ships as a template (`games/ffxiv.yaml`)
+//! that `lzshade game add ffxiv` copies, and other games are added from Steam
+//! or written by hand.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -53,8 +55,8 @@ pub struct GameConfig {
     pub locate: Locate,
     /// Whether to put the native d3dcompiler_47.dll into the Wine prefix.
     pub d3dcompiler: bool,
-    /// Whether to install the gposingway shader and preset pack.
-    pub gposingway: bool,
+    /// Packs this game shouldn't get, by name, even where they match it.
+    pub skip_packs: Vec<String>,
     /// Extra shader repositories, in the file's order.
     pub repos: Vec<Repo>,
     /// ReShade.ini settings to fill in when they're missing.
@@ -146,7 +148,7 @@ struct RawConfig {
     #[serde(default = "yes")]
     d3dcompiler: bool,
     #[serde(default)]
-    gposingway: bool,
+    skip_packs: Vec<String>,
     #[serde(default)]
     repos: Vec<RepoEntry>,
     #[serde(default)]
@@ -251,7 +253,7 @@ impl RawConfig {
             exe: self.exe,
             locate,
             d3dcompiler: self.d3dcompiler,
-            gposingway: self.gposingway,
+            skip_packs: self.skip_packs,
             repos,
             reshade_ini,
             hooks: self.hooks,
@@ -341,6 +343,7 @@ impl Games {
             }
             let loaded = fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))
+                .and_then(|text| upgrade_file(&path, text))
                 .and_then(|text| GameConfig::parse(id, &path, &text));
             match loaded {
                 Ok(config) => {
@@ -438,23 +441,76 @@ pub fn set_repos(config: &GameConfig, repos: &[Repo]) -> Result<()> {
     fsutil::write_atomic(&config.file, updated.as_bytes())
 }
 
-/// `text` with the top-level `key:` and everything indented under it (or
-/// listed under it) replaced by `block`, or with `block` added at the end
-/// if there's no such key.
-fn replace_top_level(text: &str, key: &str, block: &str) -> String {
-    let lines: Vec<&str> = text.lines().collect();
+/// A game file from before packs had their own files said `gposingway:
+/// true` (or `false`). The built-in gposingway pack now finds FFXIV by
+/// itself, so `true` just goes, and `false` becomes `skip_packs:
+/// [gposingway]`. Saves the file if it changed.
+fn upgrade_file(path: &Path, text: String) -> Result<String> {
+    let Some(line) = text.lines().find(|line| line.starts_with("gposingway:")) else {
+        return Ok(text);
+    };
+    let on = matches!(
+        line["gposingway:".len()..]
+            .split('#')
+            .next()
+            .unwrap_or_default()
+            .trim(),
+        "true" | "yes" | "on"
+    );
+    let block = if on { "" } else { "skip_packs: [gposingway]\n" };
+    let mut upgraded = replace_top_level(&text, "gposingway", block);
+    if on {
+        upgraded = drop_comment_about(&text, &upgraded, "gposingway:", "gposingway");
+    }
+    fsutil::write_atomic(path, upgraded.as_bytes())?;
+    Ok(upgraded)
+}
+
+/// `upgraded` without the comment lines that sat right above `key` in
+/// `original`, when they mention `word`: the key's own comment, which
+/// would otherwise be left describing nothing.
+fn drop_comment_about(original: &str, upgraded: &str, key: &str, word: &str) -> String {
+    let lines: Vec<&str> = original.lines().collect();
+    let Some(at) = lines.iter().position(|line| line.starts_with(key)) else {
+        return upgraded.to_owned();
+    };
+    let mut start = at;
+    while start > 0 && lines[start - 1].starts_with('#') {
+        start -= 1;
+    }
+    let comment = &lines[start..at];
+    if comment.is_empty() || !comment.iter().any(|line| line.contains(word)) {
+        return upgraded.to_owned();
+    }
+    // Everything before the comment is unchanged in `upgraded`, and the
+    // comment comes right after it.
+    let kept: Vec<&str> = upgraded.lines().collect();
+    let mut out: Vec<&str> = kept[..start].to_vec();
+    out.extend(&kept[start + comment.len()..]);
+    // A blank line left on both sides of the gap only needs to stay once.
+    if start > 0
+        && out
+            .get(start - 1)
+            .is_some_and(|line| line.trim().is_empty())
+        && out.get(start).is_some_and(|line| line.trim().is_empty())
+    {
+        out.remove(start);
+    }
+    let mut out = out.join("\n");
+    out.push('\n');
+    out
+}
+
+/// Where the top-level `key:` block is in `lines`: from the key's line up
+/// to (not including) the next line that starts at the left edge and isn't
+/// a list item (YAML lets those sit at the key's own indent). Blank lines
+/// before what follows stay with what follows.
+fn block_range(lines: &[&str], key: &str) -> Option<(usize, usize)> {
     let is_key = |line: &str| {
         line.strip_prefix(key)
             .is_some_and(|rest| rest.starts_with(':'))
     };
-    let Some(start) = lines.iter().position(|line| is_key(line)) else {
-        let mut out = text.trim_end().to_owned();
-        out.push_str("\n\n");
-        out.push_str(block);
-        return out;
-    };
-    // The block runs until the next line that starts at the left edge and
-    // isn't a list item (YAML lets those sit at the key's own indent).
+    let start = lines.iter().position(|line| is_key(line))?;
     let mut end = start + 1;
     while end < lines.len() {
         let line = lines[end];
@@ -466,10 +522,26 @@ fn replace_top_level(text: &str, key: &str, block: &str) -> String {
         }
         end += 1;
     }
-    // Blank lines before what follows stay with what follows.
     while end > start + 1 && lines[end - 1].trim().is_empty() {
         end -= 1;
     }
+    Some((start, end))
+}
+
+/// `text` with the top-level `key:` and everything indented under it (or
+/// listed under it) replaced by `block`, or with `block` added at the end
+/// if there's no such key.
+fn replace_top_level(text: &str, key: &str, block: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some((start, end)) = block_range(&lines, key) else {
+        if block.is_empty() {
+            return text.to_owned();
+        }
+        let mut out = text.trim_end().to_owned();
+        out.push_str("\n\n");
+        out.push_str(block);
+        return out;
+    };
     let mut out: Vec<&str> = lines[..start].to_vec();
     out.extend(block.trim_end().lines());
     out.extend(&lines[end..]);
@@ -533,7 +605,8 @@ const MORE_SETTINGS: &str = "\
 # More that can go in a game's file (see lzshade's README):
 #
 # d3dcompiler: false    # leave the prefix's d3dcompiler_47.dll alone
-# gposingway: true      # gposingway's shaders and presets (made for FFXIV)
+# skip_packs: [name]    # shader packs this game shouldn't get, though
+#                       # they match it (packs pick their own games)
 #
 # reshade_ini:          # ReShade.ini settings, filled in when missing
 #   GENERAL:
@@ -551,7 +624,8 @@ const MORE_SETTINGS: &str = "\
 const MORE_SETTINGS: &str = "\
 # More that can go in a game's file (see lzshade's README):
 #
-# gposingway: true      # gposingway's shaders and presets (made for FFXIV)
+# skip_packs: [name]    # shader packs this game shouldn't get, though
+#                       # they match it (packs pick their own games)
 #
 # reshade_ini:          # ReShade.ini settings, filled in when missing
 #   GENERAL:
@@ -575,7 +649,7 @@ const STEAM_LOCATE_NOTE: &str = if platform::GAMES_RUN_IN_WINE {
 };
 
 /// The file for a game added from Steam.
-pub fn steam_file(name: &str, app_id: u32, exe: &Path, repos: &[Repo], gposingway: bool) -> String {
+pub fn steam_file(name: &str, app_id: u32, exe: &Path, repos: &[Repo]) -> String {
     let exe = exe.to_string_lossy().replace('\\', "/");
     let mut text = format!(
         "# lzshade's settings for {name}.\n\
@@ -596,9 +670,6 @@ pub fn steam_file(name: &str, app_id: u32, exe: &Path, repos: &[Repo], gposingwa
         yaml_str(name),
         yaml_str(&exe),
     );
-    if gposingway {
-        text.push_str("gposingway: true\n\n");
-    }
     text.push_str("# Shader repositories from GitHub; `lzshade repo add` adds to this.\n");
     text.push_str(&repos_yaml(repos));
     text.push('\n');
@@ -636,8 +707,6 @@ fn migrate(dir: &Path) -> Result<()> {
         launcher: OldLauncher,
         exe: PathBuf,
         #[serde(default)]
-        gposingway: bool,
-        #[serde(default)]
         repos: Vec<Repo>,
     }
     #[derive(Deserialize)]
@@ -667,7 +736,7 @@ fn migrate(dir: &Path) -> Result<()> {
                     replace_top_level(ffxiv(), "repos", &repos_yaml(&game.repos))
                 }
                 OldLauncher::Steam { app_id } => {
-                    steam_file(&game.name, app_id, &game.exe, &game.repos, game.gposingway)
+                    steam_file(&game.name, app_id, &game.exe, &game.repos)
                 }
             };
             files.push((id, text));
@@ -943,7 +1012,7 @@ mod tests {
             ffxiv.game_dir_in(Path::new("/games/FFXIV")),
             Path::new("/games/FFXIV/game")
         );
-        assert!(ffxiv.gposingway);
+        assert!(ffxiv.skip_packs.is_empty());
         assert!(ffxiv.d3dcompiler);
         assert!(ffxiv.locate.script.is_some());
         assert!(ffxiv.repos.is_empty());
@@ -983,7 +1052,7 @@ hooks:
             Some(home.join("Games/some-game").as_path())
         );
         assert!(!config.d3dcompiler);
-        assert!(!config.gposingway);
+        assert!(config.skip_packs.is_empty());
         assert_eq!(config.repos[0].name, "reshade-shaders");
         assert_eq!(config.repos[1].name, "sfx");
         assert_eq!(config.repos[1].branch.as_deref(), Some("master"));
@@ -1042,13 +1111,48 @@ hooks:
     }
 
     #[test]
+    fn game_files_no_longer_list_packs() {
+        let err = format!(
+            "{:#}",
+            parse("name: G\nexe: g.exe\nlocate: {steam: 1}\npacks: []\n").unwrap_err()
+        );
+        assert!(err.contains("unknown field `packs`"), "{err}");
+        let config =
+            parse("name: G\nexe: g.exe\nlocate: {steam: 1}\nskip_packs: [gposingway]\n").unwrap();
+        assert_eq!(config.skip_packs, ["gposingway"]);
+    }
+
+    #[test]
+    fn upgrades_the_old_gposingway_switch() {
+        let dir = std::env::temp_dir().join(format!("lzshade-test-upgrade-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ffxiv.yaml");
+        let old = "name: FFXIV\nexe: game/ffxiv_dx11.exe\nlocate: {steam: 39210}\n\n\
+                   # gposingway's shaders and presets, made for FFXIV's GPose.\n\
+                   gposingway: true\n\n# Shader repos.\nrepos: []\n";
+        let upgraded = upgrade_file(&path, old.to_owned()).unwrap();
+        assert_eq!(
+            upgraded,
+            "name: FFXIV\nexe: game/ffxiv_dx11.exe\nlocate: {steam: 39210}\n\n# Shader repos.\nrepos: []\n"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), upgraded);
+        assert!(parse(&upgraded).unwrap().skip_packs.is_empty());
+
+        let off = upgrade_file(&path, old.replace("true", "false")).unwrap();
+        assert_eq!(parse(&off).unwrap().skip_packs, ["gposingway"]);
+        assert!(off.contains("# gposingway's shaders"), "{off}");
+        let unchanged = "name: G\n".to_owned();
+        assert_eq!(upgrade_file(&path, unchanged.clone()).unwrap(), unchanged);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn steam_files_read_back() {
         let text = steam_file(
             "Granblue Fantasy: Relink",
             881020,
             Path::new("granblue_fantasy_relink.exe"),
             &standard_repos(),
-            false,
         );
         let config = parse(&text).unwrap();
         assert_eq!(config.name, "Granblue Fantasy: Relink");

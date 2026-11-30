@@ -28,9 +28,9 @@ locate:
     [Console]::Error.WriteLine('FFXIV not found; set locate: install_dir in this file')
     exit 1
 
-# gposingway's shaders and presets, made for FFXIV's GPose. It also brings a
-# ReShade.ini when the game has none.
-gposingway: true
+# gposingway's shaders and presets come from lzshade's built-in gposingway
+# pack, which knows FFXIV by its exe; `skip_packs: [gposingway]` turns it
+# off for this game.
 
 # Extra shader repositories from GitHub; `lzshade repo add` adds to this.
 repos: []
