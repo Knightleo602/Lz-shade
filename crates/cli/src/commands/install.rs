@@ -4,7 +4,9 @@ use std::fs;
 
 use anyhow::Result;
 use lzshade_core::game::{self, GameInstall, Overrides};
-use lzshade_core::install::{self, Action, ApplyOptions, Plan, RepoPlan, ReshadeChoice, Summary};
+use lzshade_core::install::{
+    self, Action, ApplyOptions, PackPlan, Plan, RepoPlan, ReshadeChoice, Summary,
+};
 use lzshade_core::{addon, d3dcompiler, ini, platform, repos, reshade};
 
 use crate::commands::auto_update::addon_missing_note;
@@ -60,18 +62,13 @@ pub fn print_plan(plan: &Plan) {
             (_, true, _) => format!("{reshade} (pinned)"),
         },
     );
-    if plan.uses_gposingway {
-        row(
-            "gposingway",
-            &describe(
-                &plan.gposingway,
-                &plan.gposingway_version,
-                "shader or preset folder missing",
-            ),
-        );
-    }
-    if plan.write_ini {
-        row("ReShade.ini", "missing; will write gposingway's");
+    for pack in &plan.packs {
+        row(&pack.pack.name, &describe_pack(pack));
+        if pack.release.is_some() {
+            for file in &pack.missing_files {
+                row(file, &format!("missing; will put in {}'s", pack.pack.name));
+            }
+        }
     }
     if !plan.reshade_ini.is_empty() {
         let keys: Vec<String> = plan
@@ -91,6 +88,19 @@ pub fn print_plan(plan: &Plan) {
     }
     if plan.repo_search_paths {
         row("search paths", "will add lzshade-shaders to ReShade.ini");
+    }
+}
+
+/// One shader pack's row in a plan.
+pub fn describe_pack(pack: &PackPlan) -> String {
+    match (&pack.release, &pack.error) {
+        (Some(release), None) => {
+            describe(&pack.action, &release.version, "its folders are missing")
+        }
+        (_, error) => format!(
+            "couldn't check, left as it is: {}",
+            error.as_deref().unwrap_or("no release")
+        ),
     }
 }
 
@@ -160,26 +170,22 @@ fn print_summary(plan: &Plan, summary: &Summary, install: &GameInstall) {
             ),
         },
     );
-    if plan.uses_gposingway {
+    for pack in &plan.packs {
+        let installed = summary
+            .packs_installed
+            .iter()
+            .find(|(name, _, _)| *name == pack.pack.name);
         row(
-            "gposingway",
-            &if plan.gposingway.is_needed() {
-                format!(
-                    "{} ({} files)",
-                    plan.gposingway_version, summary.files_extracted
-                )
-            } else {
-                format!("{} (already up to date)", plan.gposingway_version)
+            &pack.pack.name,
+            &match (installed, &pack.release) {
+                (Some((_, version, files)), _) => format!("{version} ({files} files)"),
+                (None, Some(release)) => format!("{} (already up to date)", release.version),
+                (None, None) => describe_pack(pack),
             },
         );
-        row(
-            "ReShade.ini",
-            if summary.wrote_ini {
-                "written from gposingway"
-            } else {
-                "kept the existing file"
-            },
-        );
+    }
+    for (file, pack) in &summary.files_added {
+        row(file, &format!("put in from {pack}"));
     }
     if !summary.ini_settings.is_empty() {
         row(

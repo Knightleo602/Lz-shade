@@ -28,7 +28,12 @@ pub struct State {
     /// `reshade_version` was asked for by number, so updates keep it rather
     /// than moving to the latest.
     pub reshade_pinned: bool,
-    pub gposingway_version: Option<String>,
+    /// Shader packs installed, by name, with their version.
+    pub packs: BTreeMap<String, String>,
+    /// gposingway's version, from before packs were described by game
+    /// files; read into `packs` and not written back.
+    #[serde(rename = "gposingway_version", skip_serializing)]
+    pub(crate) legacy_gposingway_version: Option<String>,
     /// Whether lzshade put the native d3dcompiler_47.dll into the prefix, as
     /// opposed to finding one already there.
     pub d3dcompiler_installed: bool,
@@ -104,13 +109,23 @@ fn load_file() -> Result<StateFile> {
 /// which was always FFXIV's.
 fn parse(text: &str) -> Result<StateFile> {
     let value: serde_json::Value = serde_json::from_str(text)?;
-    if value.get("games").is_some() {
-        return Ok(serde_json::from_value(value)?);
-    }
-    let legacy: State = serde_json::from_value(value)?;
-    let mut file = StateFile::default();
-    if legacy != State::default() {
-        file.games.insert(LEGACY_GAME.to_owned(), legacy);
+    let mut file = if value.get("games").is_some() {
+        serde_json::from_value(value)?
+    } else {
+        let legacy: State = serde_json::from_value(value)?;
+        let mut file = StateFile::default();
+        if legacy != State::default() {
+            file.games.insert(LEGACY_GAME.to_owned(), legacy);
+        }
+        file
+    };
+    for state in file.games.values_mut() {
+        if let Some(version) = state.legacy_gposingway_version.take() {
+            state
+                .packs
+                .entry("gposingway".to_owned())
+                .or_insert(version);
+        }
     }
     Ok(file)
 }
@@ -145,7 +160,7 @@ mod tests {
         .unwrap();
         let ffxiv = &file.games[LEGACY_GAME];
         assert_eq!(ffxiv.reshade_version.as_deref(), Some("6.8.0"));
-        assert_eq!(ffxiv.gposingway_version.as_deref(), Some("8.3.1"));
+        assert_eq!(ffxiv.packs["gposingway"], "8.3.1");
         assert_eq!(file.games.len(), 1);
     }
 

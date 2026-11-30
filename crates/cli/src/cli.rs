@@ -31,8 +31,8 @@ pub enum Command {
     /// Add, remove or list the games lzshade looks after
     ///
     /// Each game has a YAML file in ~/.config/lzshade/games/ saying how to
-    /// find it and what it gets: gposingway, shader repos, ReShade.ini
-    /// settings and hooks. `game add ffxiv` copies the file lzshade ships
+    /// find it and what it gets: shader packs and repos, ReShade.ini
+    /// settings, and scripts run around updates and as the game starts. `game add ffxiv` copies the file lzshade ships
     /// for FFXIV, and `game add <id> --steam <app>` writes one for a Steam
     /// game.
     Game {

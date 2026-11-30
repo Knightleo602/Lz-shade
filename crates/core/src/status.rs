@@ -10,7 +10,7 @@ use crate::game::GameInstall;
 use crate::reshade;
 use crate::state::State;
 use crate::wine::DllKind;
-use crate::{addon, d3dcompiler};
+use crate::{addon, d3dcompiler, packs};
 
 #[derive(Debug, Serialize)]
 pub struct Status {
@@ -23,12 +23,21 @@ pub struct Status {
     pub d3dcompiler: Option<DllKind>,
     /// Whether lzshade has a record of installing this game.
     pub installed: bool,
-    /// The gposingway version lzshade last installed.
-    pub gposingway_version: Option<String>,
+    /// The game file's shader packs, in its order.
+    pub packs: Vec<PackStatus>,
     /// Updates keep ReShade on the version it was installed at.
     pub reshade_pinned: bool,
     /// Extra shader repositories, in the order they were added.
     pub repos: Vec<RepoStatus>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PackStatus {
+    pub name: String,
+    /// The version lzshade last installed, if it has.
+    pub version: Option<String>,
+    /// Whether all its folders are in the game folder.
+    pub present: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -45,8 +54,6 @@ pub struct GameDirStatus {
     pub exe_found: bool,
     pub reshade: reshade::Installed,
     pub reshade_ini: bool,
-    pub shaders_dir: bool,
-    pub presets_dir: bool,
     /// Whether lzshade's add-on is in the game folder.
     pub lzshade_addon: bool,
     /// `[LZSHADE] AutoUpdate` in ReShade.ini, if set.
@@ -62,8 +69,6 @@ pub fn collect(install: GameInstall) -> Result<Status> {
             exe_found: install.exe().is_file(),
             reshade: reshade::installed(&game_dir)?,
             reshade_ini: game_dir.join("ReShade.ini").is_file(),
-            shaders_dir: game_dir.join("reshade-shaders").is_dir(),
-            presets_dir: game_dir.join("reshade-presets").is_dir(),
             lzshade_addon: addon::is_installed(&game_dir),
             auto_update: addon::auto_update(&game_dir)?,
             addons: list_addons(&game_dir)?,
@@ -77,6 +82,15 @@ pub fn collect(install: GameInstall) -> Result<Status> {
         None
     };
     let state = State::load(&install.id)?;
+    let packs = install
+        .packs
+        .iter()
+        .map(|pack| PackStatus {
+            name: pack.name.clone(),
+            version: state.packs.get(&pack.name).cloned(),
+            present: packs::folders_present(pack, &game_dir),
+        })
+        .collect();
     let repos = install
         .repos
         .iter()
@@ -94,7 +108,7 @@ pub fn collect(install: GameInstall) -> Result<Status> {
         game,
         d3dcompiler,
         installed: state.game_dir.is_some(),
-        gposingway_version: state.gposingway_version,
+        packs,
         reshade_pinned: state.reshade_pinned,
         repos,
     })

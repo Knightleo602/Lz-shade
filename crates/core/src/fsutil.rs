@@ -53,6 +53,22 @@ pub fn remove_path(path: &Path) -> Result<()> {
     .with_context(|| format!("removing {}", path.display()))
 }
 
+/// How many files are at or under `path`, not following symlinks.
+pub fn count_files(path: &Path) -> usize {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => fs::read_dir(path)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| count_files(&entry.path()))
+                    .sum()
+            })
+            .unwrap_or(0),
+        Ok(_) => 1,
+        Err(_) => 0,
+    }
+}
+
 /// Total size of the files under `path`, not following symlinks. Unreadable
 /// entries count as zero.
 pub fn dir_size(path: &Path) -> u64 {

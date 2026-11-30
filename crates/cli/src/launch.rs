@@ -178,9 +178,15 @@ fn pending(plan: &Plan) -> Vec<(String, bool)> {
     if plan.addon.is_needed() {
         pending.push(("lzshade's add-on".to_owned(), true));
     }
-    if plan.uses_gposingway && plan.gposingway.is_needed() {
-        pending.push((format!("gposingway {}", plan.gposingway_version), false));
-    }
+    pending.extend(
+        plan.packs
+            .iter()
+            .filter(|pack| pack.is_needed())
+            .filter_map(|pack| {
+                let release = pack.release.as_ref()?;
+                Some((format!("{} {}", pack.pack.name, release.version), false))
+            }),
+    );
     pending.extend(
         plan.repos
             .iter()

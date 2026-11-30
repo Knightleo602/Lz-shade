@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::games::{GameConfig, Games, Hooks, IniSetting};
+use crate::packs::{self, Pack};
 use crate::repos::Repo;
 use crate::state::State;
 use crate::{fsutil, hooks, platform, steam};
@@ -44,8 +45,8 @@ pub struct GameInstall {
     /// Whether the game's file wants the native d3dcompiler_47.dll in the
     /// prefix. See [`GameInstall::manages_d3dcompiler`].
     pub d3dcompiler: bool,
-    /// Whether the gposingway pack goes in.
-    pub gposingway: bool,
+    /// The shader packs that match the game (less any its file skips).
+    pub packs: Vec<Pack>,
     /// Extra shader repositories, in the file's order.
     pub repos: Vec<Repo>,
     #[serde(skip)]
@@ -186,7 +187,7 @@ pub fn detect_game(config: &GameConfig, overrides: &Overrides) -> Result<GameIns
         prefix,
         config_file: config.file.clone(),
         d3dcompiler: config.d3dcompiler,
-        gposingway: config.gposingway,
+        packs: packs::for_game(config)?,
         repos: config.repos.clone(),
         reshade_ini: config.reshade_ini.clone(),
         hooks: config.hooks.clone(),

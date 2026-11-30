@@ -1,0 +1,26 @@
+# gposingway's shaders and presets, made for FFXIV's GPose.
+#
+# lzshade ships this pack, and every game it matches below gets it, however
+# the game was added; a game's file turns it off with
+# `skip_packs: [gposingway]`. To change it, copy this file to
+# ~/.config/lzshade/packs/gposingway.yaml, which then replaces it.
+
+# FFXIV, by its exe, and by its Steam app id.
+games:
+  exe: [ffxiv_dx11.exe]
+  steam: [39210]
+
+# Reads gposingway's release file (the one its own updater reads) for the
+# latest version, its zip, and the files it has retired.
+check: |
+  url=https://github.com/gposingway/gposingway/releases/latest/download/gposingway-definitions.json
+  defs=$(curl -fsSL --max-time 15 "$url") || exit 1
+  defs=$(printf '%s\n' "$defs" | tr -d '\r')
+  printf '%s\n' "$defs" | sed -n 's/.*"version" *: *"\([^"]*\)".*/version=\1/p'
+  printf '%s\n' "$defs" | sed -n 's/.*"gposingwayUrl" *: *"\([^"]*\)".*/url=\1/p'
+  printf '%s\n' "$defs" | sed -n '/"Deprecated"/,/]/s/^ *"\(.*\)",\{0,1\}$/remove=\1/p'
+
+# The zip's two folders replace the game's; its ReShade.ini only goes in
+# when the game has none.
+folders: [reshade-shaders, reshade-presets]
+if_missing: [ReShade.ini]

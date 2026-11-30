@@ -30,6 +30,12 @@ pub fn config_dir() -> Result<PathBuf> {
         .join("lzshade"))
 }
 
+/// Shader packs of the user's own, one `<name>.yaml` file each, alongside
+/// the ones built into lzshade.
+pub fn packs_dir() -> Result<PathBuf> {
+    Ok(config_dir()?.join("packs"))
+}
+
 /// The games lzshade looks after, one `<id>.yaml` file each.
 pub fn games_dir() -> Result<PathBuf> {
     Ok(config_dir()?.join("games"))
