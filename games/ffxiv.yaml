@@ -45,3 +45,5 @@ repos: []
 #   after_update: ...   # after it has
 #   on_launch: ...      # each game start, before ReShade loads shaders
 #   after_uninstall: ...
+#
+# shell: [bash, -c]     # what runs the scripts, instead of sh -c

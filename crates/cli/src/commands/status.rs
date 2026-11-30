@@ -44,18 +44,21 @@ fn print_status(status: &Status) {
     );
     row("settings", &install.config_file.display().to_string());
     row("game folder", &install.game_dir.display().to_string());
-    row("wine prefix", &install.prefix.display().to_string());
+    if let Some(prefix) = &install.prefix {
+        row("wine prefix", &prefix.display().to_string());
+    }
     println!();
 
     row(
         "d3dcompiler_47",
         match status.d3dcompiler {
-            _ if !install.d3dcompiler => "left to the game (its file turns this off)",
-            DllKind::Native => "native DLL in system32 (good)",
-            DllKind::WineBuiltin | DllKind::WinePlaceholder => {
+            None if install.prefix.is_none() => "Windows' own",
+            None => "left to the game (its file turns this off)",
+            Some(DllKind::Native) => "native DLL in system32 (good)",
+            Some(DllKind::WineBuiltin | DllKind::WinePlaceholder) => {
                 "Wine's own copy; ReShade needs the native DLL"
             }
-            DllKind::Missing => "missing from system32",
+            Some(DllKind::Missing) => "missing from system32",
         },
     );
     if install.gposingway {

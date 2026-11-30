@@ -7,18 +7,20 @@
 //! entry in ReShade's Add-ons tab. Only what's already downloaded is
 //! installed, so the game is only held up for a few seconds; the rest
 //! downloads in the background and goes in at the next start.
+//!
+//! On Windows the add-on runs lzshade with pipes for stdin and stdout. Under
+//! Wine it can't (Wine gives a Linux program started from the game nothing
+//! there), so it listens on a loopback port and passes `--report-to`.
 
 use std::cell::Cell;
 use std::io::{self, IsTerminal, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::os::fd::OwnedFd;
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::net::SocketAddr;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use lzshade_core::game::{self, GameInstall, Overrides};
 use lzshade_core::hooks::{self, Hook};
 use lzshade_core::install::{self, ApplyOptions, Plan};
+use lzshade_core::platform;
 use lzshade_core::report::{Reporter, Unit};
 
 use crate::background;
@@ -36,7 +38,8 @@ pub fn run(overrides: &Overrides, report_to: Option<SocketAddr>) -> Result<()> {
 }
 
 /// `--report-to <address>`: connects back to the add-on and runs the update
-/// with its output going there.
+/// with its output going there. Only the add-on running a Linux lzshade
+/// under Wine asks for this.
 ///
 /// Wine starts Linux programs from the game with nothing on stdout, so the
 /// add-on listens on a loopback port instead. Running the update as a child
@@ -46,19 +49,30 @@ pub fn run(overrides: &Overrides, report_to: Option<SocketAddr>) -> Result<()> {
 /// Steam's `LD_PRELOAD` (its overlay, in 32 and 64-bit) is dropped for the
 /// child: lzshade doesn't need the overlay, and the loader's complaint about
 /// the 32-bit copy would otherwise end up in ReShade.log.
+#[cfg(unix)]
 fn report_on_launch(address: SocketAddr, install: &GameInstall) -> Result<()> {
+    use std::net::TcpStream;
+    use std::os::fd::OwnedFd;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    use anyhow::Context;
+
     let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_secs(5)) else {
         // The add-on stopped waiting; update anyway, unheard.
         return update_on_launch(install);
     };
     let exe = std::env::current_exe().context("finding the lzshade binary")?;
-    let status = Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .arg("--game")
         .arg(&install.id)
         .arg("--game-path")
-        .arg(&install.game_dir)
-        .arg("--prefix")
-        .arg(&install.prefix)
+        .arg(&install.game_dir);
+    if let Some(prefix) = &install.prefix {
+        command.arg("--prefix").arg(prefix);
+    }
+    let status = command
         .args(["update", "--on-launch"])
         .env_remove("LD_PRELOAD")
         // The add-on answers on the same connection; see `may_install`.
@@ -70,19 +84,27 @@ fn report_on_launch(address: SocketAddr, install: &GameInstall) -> Result<()> {
     std::process::exit(status.code().unwrap_or(1));
 }
 
+/// The add-on only asks for a connection when it runs lzshade under Wine.
+#[cfg(not(unix))]
+fn report_on_launch(_address: SocketAddr, _install: &GameInstall) -> Result<()> {
+    anyhow::bail!("--report-to is only for a Linux lzshade run from the game under Wine")
+}
+
 /// The update itself, printing for the add-on.
 fn update_on_launch(install: &GameInstall) -> Result<()> {
+    // The add-on waits for stdout to close; a background download mustn't
+    // hold on to it.
+    platform::keep_stdio_private();
     // Wine passes paths through its dosdevices links; resolve them so
     // they match what install recorded.
+    let resolve = |path: &std::path::Path| path.canonicalize().unwrap_or(path.to_path_buf());
     let install = GameInstall {
-        game_dir: install
-            .game_dir
-            .canonicalize()
-            .unwrap_or(install.game_dir.clone()),
-        prefix: install
-            .prefix
-            .canonicalize()
-            .unwrap_or(install.prefix.clone()),
+        game_dir: if platform::GAMES_RUN_IN_WINE {
+            resolve(&install.game_dir)
+        } else {
+            install.game_dir.clone()
+        },
+        prefix: install.prefix.as_deref().map(resolve),
         ..install.clone()
     };
     match update(&install) {

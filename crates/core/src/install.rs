@@ -212,12 +212,12 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
         .as_deref()
         .is_some_and(|dir| fsutil::same_path(dir, &game_dir));
     let other_prefix = installed_here
-        && state
-            .prefix
-            .as_deref()
-            .is_some_and(|prefix| !fsutil::same_path(prefix, &install.prefix));
+        && matches!(
+            (state.prefix.as_deref(), install.prefix.as_deref()),
+            (Some(recorded), Some(current)) if !fsutil::same_path(recorded, current)
+        );
 
-    let d3dcompiler = if install.d3dcompiler {
+    let d3dcompiler = if install.manages_d3dcompiler() {
         d3dcompiler_action(
             d3dcompiler::status(install).context("checking d3dcompiler_47.dll")?,
             installed_here && !other_prefix && state.owns_d3dcompiler(),
@@ -226,10 +226,14 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
         Action::Keep
     };
     // Checked before anything is downloaded, rather than failing half-way.
-    if d3dcompiler.is_needed() && !other_prefix && !install.system32().is_dir() {
+    if let Some(system32) = install.system32()
+        && d3dcompiler.is_needed()
+        && !other_prefix
+        && !system32.is_dir()
+    {
         bail!(
             "{} doesn't exist; {}",
-            install.system32().display(),
+            system32.display(),
             install.prefix_hint()
         );
     }
@@ -321,7 +325,7 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
     let reshade_ini = missing_ini_settings(&game_dir, &install.reshade_ini)?;
 
     Ok(Plan {
-        manages_d3dcompiler: install.d3dcompiler,
+        manages_d3dcompiler: install.manages_d3dcompiler(),
         d3dcompiler,
         reshade_version,
         reshade_pinned,
@@ -546,7 +550,7 @@ pub fn apply(
         let outcome = d3dcompiler::install(install, reporter)?;
         if let d3dcompiler::Outcome::Installed { backup } = &outcome {
             state.d3dcompiler_installed = true;
-            state.prefix = Some(install.prefix.clone());
+            state.prefix = install.prefix.clone();
             if backup.is_some() {
                 state.d3dcompiler_backup = backup.clone();
             }
@@ -561,7 +565,7 @@ pub fn apply(
     state.reshade_pinned = plan.reshade_pinned;
     // From inside the game, the prefix could be one lzshade never set up.
     if state.prefix.is_none() && !options.from_game {
-        state.prefix = Some(install.prefix.clone());
+        state.prefix = install.prefix.clone();
     }
     state.save(&install.id)?;
 

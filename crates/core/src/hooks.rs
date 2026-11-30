@@ -1,13 +1,14 @@
 //! The shell scripts in a game's file: its hooks, run around updates and as
 //! the game starts, and the `locate` script that finds the game.
 //!
-//! Each runs with `sh -c` in the game folder, with stdin closed and these
-//! in its environment:
+//! Each runs in the game folder with the game file's `shell` (`sh -c` on
+//! Linux and PowerShell on Windows, unless the file names another), with
+//! stdin closed and these in its environment:
 //!
 //! - `LZSHADE_GAME`: the game's id
 //! - `LZSHADE_GAME_NAME`: its name
 //! - `LZSHADE_GAME_DIR`: the folder ReShade is in, next to the game's exe
-//! - `LZSHADE_PREFIX`: the game's Wine prefix
+//! - `LZSHADE_PREFIX`: the game's Wine prefix (not on Windows)
 //! - `LZSHADE_HOOK`: which hook is running
 //! - `LZSHADE_UPDATED`: for `after_update` and `on_launch`, what this run
 //!   changed, comma-separated: `addon`, `gposingway`, `repo:<name>`,
@@ -69,15 +70,17 @@ pub fn run(
         return Ok(());
     };
     reporter.step(&format!("Running the {} hook", hook.name()));
-    let mut command = shell(script, hook.name());
+    let mut command = shell(&install.shell, script, hook.name())?;
     command
         .env("LZSHADE_GAME", &install.id)
         .env("LZSHADE_GAME_NAME", &install.name)
         .env("LZSHADE_GAME_DIR", &install.game_dir)
-        .env("LZSHADE_PREFIX", &install.prefix)
         .env("LZSHADE_HOOK", hook.name())
         .env("LZSHADE_UPDATED", updated.join(","))
         .stdin(Stdio::null());
+    if let Some(prefix) = &install.prefix {
+        command.env("LZSHADE_PREFIX", prefix);
+    }
     if install.game_dir.is_dir() {
         command.current_dir(&install.game_dir);
     }
@@ -96,8 +99,8 @@ pub fn run(
 
 /// Runs a `locate` script and returns its output, failing with what it
 /// printed to stderr if it fails.
-pub fn run_locate(script: &str, file: &Path) -> Result<Output> {
-    let output = shell(script, "locate")
+pub fn run_locate(script: &str, shell_command: &[String], file: &Path) -> Result<Output> {
+    let output = shell(shell_command, script, "locate")?
         .stdin(Stdio::null())
         .output()
         .context("running the locate script")?;
@@ -115,9 +118,16 @@ pub fn run_locate(script: &str, file: &Path) -> Result<Output> {
     Ok(output)
 }
 
-/// `sh -c script`, with `$0` naming it in the shell's own error messages.
-fn shell(script: &str, name: &str) -> Command {
-    let mut command = Command::new("sh");
-    command.arg("-c").arg(script).arg(format!("lzshade-{name}"));
-    command
+/// `script` run by `shell_command`, as the last argument. With the usual
+/// `sh -c`, `$0` names the script in the shell's own error messages.
+fn shell(shell_command: &[String], script: &str, name: &str) -> Result<Command> {
+    let Some((program, args)) = shell_command.split_first() else {
+        bail!("no shell to run the {name} script with");
+    };
+    let mut command = Command::new(program);
+    command.args(args).arg(script);
+    if shell_command == ["sh", "-c"] {
+        command.arg(format!("lzshade-{name}"));
+    }
+    Ok(command)
 }

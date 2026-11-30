@@ -15,7 +15,7 @@ use crate::hooks::{self, Hook};
 use crate::report::Reporter;
 use crate::reshade::{self, Installed};
 use crate::state::State;
-use crate::{addon, fsutil, paths, repos};
+use crate::{addon, fsutil, paths, platform, repos};
 
 /// ReShade's files in the game folder, including ones ReShade writes itself.
 /// gposingway's folders are added for games that get it. Screenshots are
@@ -105,7 +105,7 @@ pub fn plan(install: &GameInstall, options: &Options) -> Result<Plan> {
         if other_games.is_empty() {
             purge_dirs.push(paths::data_dir()?);
         }
-        purge_dirs.extend(shader_cache_dirs(install));
+        purge_dirs.extend(platform::reshade_cache_dirs(install.prefix.as_deref()));
         purge_dirs.retain(|dir| dir.symlink_metadata().is_ok());
     }
 
@@ -188,16 +188,4 @@ pub fn run(
         deleted,
         d3dcompiler,
     })
-}
-
-/// ReShade's compiled-shader cache, `%TEMP%\ReShade`, for each Wine user.
-fn shader_cache_dirs(install: &GameInstall) -> Vec<PathBuf> {
-    let Ok(users) = std::fs::read_dir(install.prefix.join("drive_c/users")) else {
-        return Vec::new();
-    };
-    users
-        .flatten()
-        .map(|user| user.path().join("AppData/Local/Temp/ReShade"))
-        .filter(|dir| dir.is_dir())
-        .collect()
 }

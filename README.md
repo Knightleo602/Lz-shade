@@ -1,10 +1,11 @@
 # lzshade
 
 A lazy ReShade and shader manager for Windows games under Wine and Proton on
-Linux.
+Linux, and on Windows itself.
 
 It installs the ReShade add-on build next to a game's exe, puts a native
-`d3dcompiler_47.dll` into its Wine prefix, and keeps shaders up to date: the
+`d3dcompiler_47.dll` into its Wine prefix on Linux, and keeps shaders up to
+date: the
 [gposingway](https://github.com/gposingway/gposingway) pack for FFXIV, and
 any shader repositories from GitHub. A small ReShade add-on updates everything
 as the game starts, whichever launcher starts it. Each game has a YAML file
@@ -15,7 +16,8 @@ Later phases add an in-game UI through a Dalamud plugin.
 
 `lzshade status`, `install`, `update`, `uninstall`, `game`, `repo` and
 `auto-update` work. The install and the game-start add-on have been checked in
-game with FFXIV.
+game with FFXIV on Linux. The Windows build has been tested under Wine, not
+yet on a real Windows install (see [Windows](#windows)).
 
 ## Games
 
@@ -69,16 +71,18 @@ reshade_ini:         # ReShade.ini settings, filled in when they're missing
   GENERAL:
     PreprocessorDefinitions: RESHADE_DEPTH_INPUT_IS_REVERSED=1
 
-hooks:               # shell scripts, run with sh -c in the game folder
+hooks:               # scripts, run in the game folder (sh -c; PowerShell on Windows)
   before_update: ...    # before an install or update changes files; failing stops it
   after_update: ...     # after it has
   on_launch: ...        # each game start, before ReShade loads shaders
   after_uninstall: ...
+
+shell: [bash, -c]    # what runs the scripts, the script going last
 ```
 
 Unknown keys are refused, so a typo is reported with its line rather than
 ignored. Hooks get `LZSHADE_GAME`, `LZSHADE_GAME_NAME`, `LZSHADE_GAME_DIR`,
-`LZSHADE_PREFIX` and `LZSHADE_HOOK` in their environment, and `after_update`
+`LZSHADE_PREFIX` (on Linux) and `LZSHADE_HOOK` in their environment, and `after_update`
 and `on_launch` also `LZSHADE_UPDATED`, what that run changed
 (`addon,gposingway,repo:sweetfx,reshade,d3dcompiler,reshade.ini`). The game
 waits for `on_launch`, and its output goes to `ReShade.log`. ReShade has read
@@ -91,6 +95,40 @@ game starts works the same way for every game. `lzshade game remove <id>`
 deletes a game's file once it's uninstalled. Settings from older lzshade
 versions (`games.json`, `repos.json`) are copied into game files the first
 time, and left in place for the older copy of lzshade the add-on may still run.
+
+## Windows
+
+lzshade builds and runs on Windows too, with the same commands and game
+files. What differs:
+
+- There's no Wine prefix, so there's no d3dcompiler_47 step: Windows ships
+  that DLL itself. `--prefix` and `locate: prefix` aren't used.
+- Game files live in `%APPDATA%\lzshade\games\`; downloads, state and the
+  copy of lzshade the add-on runs in `%LOCALAPPDATA%\lzshade\`.
+- Steam is found through the registry (or `C:\Program Files (x86)\Steam`).
+- Scripts (`locate` and hooks) run with Windows PowerShell; a game file's
+  `shell:` picks another, like `[cmd, /C]`. FFXIV's file
+  ([`games/windows/ffxiv.yaml`](games/windows/ffxiv.yaml)) looks for the game
+  in XIVLauncher's config, then where the official installer and Steam put it.
+- The add-on starts `lzshade.exe` directly, with pipes for its output and no
+  console window, and holds ReShade's first shader load the same way. It
+  tells the two apart by `[LZSHADE] Command` in ReShade.ini: a Linux path
+  (`/...`) goes through Wine, anything else is a Windows program.
+
+The Windows build has been tested by running it under Wine: install, update,
+the hooks, the running-game check, and the add-on starting `lzshade.exe` at
+game start, installing and holding shader loading, with a background download
+not holding the game. Not yet tried on real Windows: the PowerShell scripts
+(including FFXIV's), finding Steam through the registry, and a real game.
+
+### macOS
+
+There's no macOS build. Windows games run on a Mac through Wine-based layers
+(CrossOver, Whisky, Apple's Game Porting Toolkit), so the Windows
+`lzshade.exe` could run inside the game's bottle the way it runs under Wine
+here, with game files using `locate: install_dir`. ReShade itself only works
+well where the layer translates Direct3D through DXVK and MoltenVK rather
+than D3DMetal. None of this has been tried.
 
 ## Updating
 
@@ -214,6 +252,18 @@ sudo pacman -S mingw-w64-gcc
 
 `LZSHADE_ADDON_CXX` points the build at another compiler.
 
+The Windows build cross-compiles from Linux with the same mingw-w64:
+
+```bash
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --target x86_64-pc-windows-gnu
+# target/x86_64-pc-windows-gnu/release/lzshade.exe
+```
+
+On Windows itself, `cargo build --release` works with Rust's own toolchain;
+the add-on needs MSYS2's mingw-w64 g++, with `LZSHADE_ADDON_CXX` pointing at
+it if it isn't called `x86_64-w64-mingw32-g++`.
+
 Release builds are tuned for size and speed in the workspace `Cargo.toml`:
 link-time optimization across all crates, one codegen unit, stripped symbols,
 and `panic = "abort"`. The add-on is built with `-ffunction-sections
@@ -249,8 +299,8 @@ d3dcompiler for each game and its state in `~/.local/share/lzshade`.
 
 | Path | Contents |
 |---|---|
-| `games` | Game files lzshade ships (`ffxiv.yaml`), embedded in the binary |
-| `crates/core` | Library: game files and hooks, finding games, ReShade, d3dcompiler, gposingway, repos, state |
+| `games` | Game files lzshade ships (`ffxiv.yaml`, and `windows/ffxiv.yaml` for Windows), embedded in the binary |
+| `crates/core` | Library: game files and hooks, finding games, ReShade, d3dcompiler, gposingway, repos, state; `platform/` holds what differs between Linux and Windows |
 | `crates/cli` | The `lzshade` command: `commands/` (one module per subcommand), `launch.rs` (the game-start update), `background.rs`, `output.rs` |
 | `addon` | The game-start ReShade add-on (C++), with ReShade's API headers and Dear ImGui's header |
 
