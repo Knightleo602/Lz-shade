@@ -1,7 +1,6 @@
-//! Finding a game's install and the Wine prefix it runs in, as its file in
-//! the games folder says.
+//! Finding a game's install, and on Linux the Wine prefix it runs in, as
+//! its file in the games folder says.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -10,13 +9,13 @@ use serde::Serialize;
 use crate::games::{GameConfig, Games, Hooks, IniSetting};
 use crate::repos::Repo;
 use crate::state::State;
-use crate::{fsutil, hooks, steam};
+use crate::{fsutil, hooks, platform, steam};
 
 /// Where the paths of an install came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Source {
-    /// Steam's library files, with Proton's prefix.
+    /// Steam's library files (with Proton's prefix, on Linux).
     Steam,
     /// The game file's `locate` script.
     Script,
@@ -26,7 +25,7 @@ pub enum Source {
     Manual,
 }
 
-/// A game's install and its Wine prefix, with what its file asks for.
+/// A game's install and Wine prefix, with what its file asks for.
 #[derive(Debug, Clone, Serialize)]
 pub struct GameInstall {
     /// The id the command line uses, such as `ffxiv`.
@@ -37,10 +36,13 @@ pub struct GameInstall {
     /// presets all go here.
     pub game_dir: PathBuf,
     pub exe_name: String,
-    pub prefix: PathBuf,
+    /// The Wine prefix the game runs in. Always there on Linux, and never
+    /// on Windows, where games run as they are.
+    pub prefix: Option<PathBuf>,
     /// The game's file in the games folder.
     pub config_file: PathBuf,
-    /// Whether the native d3dcompiler_47.dll goes into the prefix.
+    /// Whether the game's file wants the native d3dcompiler_47.dll in the
+    /// prefix. See [`GameInstall::manages_d3dcompiler`].
     pub d3dcompiler: bool,
     /// Whether the gposingway pack goes in.
     pub gposingway: bool,
@@ -50,6 +52,9 @@ pub struct GameInstall {
     pub reshade_ini: Vec<IniSetting>,
     #[serde(skip)]
     pub hooks: Hooks,
+    /// The program and arguments the game's scripts run with.
+    #[serde(skip)]
+    pub shell: Vec<String>,
 }
 
 impl GameInstall {
@@ -61,13 +66,23 @@ impl GameInstall {
         self.game_dir.join(&self.exe_name)
     }
 
-    pub fn system32(&self) -> PathBuf {
-        self.prefix.join("drive_c/windows/system32")
+    /// The prefix's system32, when the game runs in one.
+    pub fn system32(&self) -> Option<PathBuf> {
+        self.prefix
+            .as_ref()
+            .map(|prefix| prefix.join("drive_c/windows/system32"))
+    }
+
+    /// Whether lzshade looks after d3dcompiler_47 for this game: its file
+    /// asks for it, and there's a Wine prefix to put it in. (Windows ships
+    /// its own.)
+    pub fn manages_d3dcompiler(&self) -> bool {
+        self.d3dcompiler && self.prefix.is_some()
     }
 
     /// Whether the game is running.
     pub fn is_running(&self) -> bool {
-        is_running(&self.exe_name)
+        platform::is_running(&self.exe_name)
     }
 
     /// What to do when the prefix doesn't exist yet.
@@ -134,21 +149,30 @@ pub fn detect_game(config: &GameConfig, overrides: &Overrides) -> Result<GameIns
         .as_deref()
         .map(|path| normalize_game_dir(path, config));
 
+    let shell = config.shell.clone().unwrap_or_else(|| {
+        platform::SHELL
+            .iter()
+            .map(|arg| (*arg).to_owned())
+            .collect()
+    });
+
     let (source, game_dir, prefix) = match (given_dir, &overrides.prefix) {
-        (Some(game_dir), Some(prefix)) => (Source::Manual, game_dir, prefix.clone()),
+        (Some(game_dir), Some(prefix)) => (Source::Manual, game_dir, Some(prefix.clone())),
+        // Without Wine there's no prefix to find, so the folder is enough.
+        (Some(game_dir), None) if !platform::GAMES_RUN_IN_WINE => (Source::Manual, game_dir, None),
         (given_dir, given_prefix) => {
-            let found = locate(config)?;
+            let found = locate(config, &shell)?;
             let game_dir = given_dir.unwrap_or_else(|| config.game_dir_in(&found.install_dir));
             let prefix = given_prefix
                 .clone()
                 .or_else(|| config.locate.prefix.clone())
-                .or(found.prefix)
-                .with_context(|| {
-                    format!(
-                        "the locate script in {} didn't print a prefix=<path> line",
-                        config.file.display()
-                    )
-                })?;
+                .or(found.prefix);
+            if platform::GAMES_RUN_IN_WINE && prefix.is_none() {
+                bail!(
+                    "the locate script in {} didn't print a prefix=<path> line",
+                    config.file.display()
+                );
+            }
             (found.source, game_dir, prefix)
         }
     };
@@ -166,6 +190,7 @@ pub fn detect_game(config: &GameConfig, overrides: &Overrides) -> Result<GameIns
         repos: config.repos.clone(),
         reshade_ini: config.reshade_ini.clone(),
         hooks: config.hooks.clone(),
+        shell,
     })
 }
 
@@ -176,7 +201,7 @@ struct Located {
     prefix: Option<PathBuf>,
 }
 
-fn locate(config: &GameConfig) -> Result<Located> {
+fn locate(config: &GameConfig, shell: &[String]) -> Result<Located> {
     let locate = &config.locate;
     if let Some(app_id) = locate.steam {
         let Some(game) = steam::find(app_id) else {
@@ -187,7 +212,7 @@ fn locate(config: &GameConfig) -> Result<Located> {
         };
         return Ok(Located {
             source: Source::Steam,
-            prefix: Some(game.prefix()),
+            prefix: game.prefix(),
             install_dir: game.install_dir,
         });
     }
@@ -202,7 +227,7 @@ fn locate(config: &GameConfig) -> Result<Located> {
         .script
         .as_deref()
         .context("the game's file has no way to locate it")?;
-    let output = hooks::run_locate(script, &config.file)?;
+    let output = hooks::run_locate(script, shell, &config.file)?;
     let (install_dir, prefix) = parse_located(&String::from_utf8_lossy(&output.stdout));
     let install_dir = install_dir.with_context(|| {
         format!(
@@ -267,98 +292,14 @@ fn game_for_dir(games: &Games, path: &Path) -> Result<Option<String>> {
         .map(|config| config.id.clone()))
 }
 
-/// Linux keeps the first 15 bytes of a process's name in `/proc/<pid>/comm`.
-const COMM_LEN: usize = 15;
-
-/// Whether a process running `exe_name` exists.
-///
-/// Wine names each process after its exe and makes `argv[0]` the Windows
-/// path, so the game shows up under its exe's name in either. Only those two
-/// are checked: a shell or editor that merely mentions the name in its
-/// arguments doesn't count.
-pub fn is_running(exe_name: &str) -> bool {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let name = entry.file_name();
-        if !name
-            .to_str()
-            .is_some_and(|pid| pid.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return false;
-        }
-        let comm = fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
-        let cmdline = fs::read(entry.path().join("cmdline")).unwrap_or_default();
-        is_game_process(exe_name, &comm, &cmdline)
-    })
-}
-
-/// Checks a process's `/proc/<pid>/comm` and `/proc/<pid>/cmdline`.
-fn is_game_process(exe_name: &str, comm: &str, cmdline: &[u8]) -> bool {
-    if exe_name.is_empty() {
-        return false;
-    }
-    let comm = comm.trim_end();
-    let short = &exe_name.as_bytes()[..exe_name.len().min(COMM_LEN)];
-    if !comm.is_empty() && comm.as_bytes().eq_ignore_ascii_case(short) {
-        return true;
-    }
-    let argv0 = cmdline.split(|&b| b == 0).next().unwrap_or_default();
-    let file_name = argv0
-        .rsplit(|&b| b == b'\\' || b == b'/')
-        .next()
-        .unwrap_or_default();
-    file_name.eq_ignore_ascii_case(exe_name.as_bytes())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn config(text: &str) -> GameConfig {
         GameConfig::parse("test", Path::new("/config/test.yaml"), text).unwrap()
-    }
-
-    #[test]
-    fn spots_the_game_process() {
-        let exe = "ffxiv_dx11.exe";
-        // How Wine presents the game.
-        assert!(is_game_process(exe, "ffxiv_dx11.exe\n", b""));
-        assert!(is_game_process(
-            exe,
-            "",
-            b"C:\\Program Files\\FFXIV\\game\\ffxiv_dx11.exe\0DEV.TestSID=x\0"
-        ));
-        assert!(is_game_process(
-            exe,
-            "",
-            b"/mnt/games/game/FFXIV_DX11.EXE\0"
-        ));
-        // Things that only mention it.
-        assert!(!is_game_process(
-            exe,
-            "zsh\n",
-            b"/usr/bin/zsh\0-c\0touch game/ffxiv_dx11.exe\0"
-        ));
-        assert!(!is_game_process(
-            exe,
-            "start.exe\n",
-            b"start.exe\0/exec\0ffxiv_dx11.exe\0"
-        ));
-        assert!(!is_game_process(exe, "", b""));
-    }
-
-    #[test]
-    fn matches_long_names_cut_short_in_comm() {
-        let relink = "granblue_fantasy_relink.exe";
-        assert!(is_game_process(relink, "granblue_fantas\n", b""));
-        assert!(is_game_process(
-            relink,
-            "",
-            b"Z:\\mnt\\games\\Granblue Fantasy Relink\\granblue_fantasy_relink.exe\0"
-        ));
-        assert!(!is_game_process(relink, "granblue\n", b""));
     }
 
     #[test]
@@ -375,6 +316,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn locates_with_a_script() {
         let game = config(
             "name: G\nexe: bin/g.exe\nlocate:\n  script: |\n    echo install_dir=/games/g\n    echo prefix=/pfx\n",
@@ -382,7 +324,7 @@ mod tests {
         let install = detect_game(&game, &Overrides::default()).unwrap();
         assert_eq!(install.source, Source::Script);
         assert_eq!(install.game_dir, Path::new("/games/g/bin"));
-        assert_eq!(install.prefix, Path::new("/pfx"));
+        assert_eq!(install.prefix.as_deref(), Some(Path::new("/pfx")));
         assert_eq!(install.exe(), Path::new("/games/g/bin/g.exe"));
 
         let failing = config("name: G\nexe: g.exe\nlocate:\n  script: echo nope >&2; exit 3\n");
@@ -409,10 +351,10 @@ mod tests {
         let install = detect_game(&game, &overrides).unwrap();
         assert_eq!(install.source, Source::Manual);
         assert_eq!(install.game_dir, Path::new("/elsewhere"));
-        assert_eq!(install.prefix, Path::new("/other-pfx"));
+        assert_eq!(install.prefix.as_deref(), Some(Path::new("/other-pfx")));
         assert_eq!(
-            install.system32(),
-            Path::new("/other-pfx/drive_c/windows/system32")
+            install.system32().as_deref(),
+            Some(Path::new("/other-pfx/drive_c/windows/system32"))
         );
     }
 

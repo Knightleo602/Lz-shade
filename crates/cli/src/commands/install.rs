@@ -5,7 +5,7 @@ use std::fs;
 use anyhow::Result;
 use lzshade_core::game::{self, GameInstall, Overrides};
 use lzshade_core::install::{self, Action, ApplyOptions, Plan, RepoPlan, ReshadeChoice, Summary};
-use lzshade_core::{addon, d3dcompiler, ini, repos, reshade};
+use lzshade_core::{addon, d3dcompiler, ini, platform, repos, reshade};
 
 use crate::commands::auto_update::addon_missing_note;
 use crate::output::{TermReporter, command_for, row};
@@ -28,6 +28,7 @@ pub fn print_plan(plan: &Plan) {
     row(
         "d3dcompiler_47",
         match plan.d3dcompiler {
+            _ if !platform::GAMES_RUN_IN_WINE => "Windows' own",
             _ if !plan.manages_d3dcompiler => "left alone (the game's file turns this off)",
             Action::Keep if plan.other_prefix => {
                 "left alone: lzshade installed into another Wine prefix"
@@ -145,6 +146,7 @@ fn print_summary(plan: &Plan, summary: &Summary, install: &GameInstall) {
     row(
         "d3dcompiler_47",
         &match &summary.d3dcompiler {
+            _ if install.prefix.is_none() => "Windows' own".to_owned(),
             _ if !install.d3dcompiler => "left to the game (its file turns this off)".to_owned(),
             d3dcompiler::Outcome::AlreadyNative => "native DLL already in place".to_owned(),
             d3dcompiler::Outcome::Installed { backup: None } => {

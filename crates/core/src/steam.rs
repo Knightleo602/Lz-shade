@@ -1,15 +1,18 @@
-//! Finding Steam games and the Proton prefixes they run in.
+//! Finding Steam games, and on Linux the Proton prefixes they run in.
 //!
 //! Steam lists its library folders in `steamapps/libraryfolders.vdf`, and
 //! each library has an `appmanifest_<app id>.acf` per installed game naming
 //! its folder under `steamapps/common`. Proton keeps each game's Wine prefix
-//! in the same library, at `steamapps/compatdata/<app id>/pfx`.
+//! in the same library, at `steamapps/compatdata/<app id>/pfx`. Where Steam
+//! itself is comes from [`platform::steam_roots`].
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+
+use crate::platform;
 
 /// An installed Steam game.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -23,13 +26,16 @@ pub struct SteamGame {
 }
 
 impl SteamGame {
-    /// The Wine prefix Proton runs the game in. It only exists once the game
-    /// has been started through Proton.
-    pub fn prefix(&self) -> PathBuf {
-        self.library
-            .join("steamapps/compatdata")
-            .join(self.app_id.to_string())
-            .join("pfx")
+    /// The Wine prefix Proton runs the game in, on Linux. It only exists
+    /// once the game has been started through Proton.
+    pub fn prefix(&self) -> Option<PathBuf> {
+        platform::GAMES_RUN_IN_WINE.then(|| {
+            self.library
+                .join("steamapps")
+                .join("compatdata")
+                .join(self.app_id.to_string())
+                .join("pfx")
+        })
     }
 }
 
@@ -81,29 +87,13 @@ pub fn search(query: &str) -> Vec<SteamGame> {
         .collect()
 }
 
-/// Steam's own folders: the native install (reached through either of its
-/// usual paths) and the Flatpak.
-fn roots() -> Vec<PathBuf> {
-    let Some(home) = dirs::home_dir() else {
-        return Vec::new();
-    };
-    let candidates = [
-        home.join(".local/share/Steam"),
-        home.join(".steam/steam"),
-        home.join(".steam/root"),
-        home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
-        home.join(".var/app/com.valvesoftware.Steam/data/Steam"),
-    ];
-    unique_dirs(candidates)
-}
-
 /// Every library folder, from each Steam install's libraryfolders.vdf. A
 /// Steam folder is a library itself even when the file doesn't say so.
 fn libraries() -> Vec<PathBuf> {
     let mut found = Vec::new();
-    for root in roots() {
+    for root in platform::steam_roots() {
         found.push(root.clone());
-        let file = root.join("steamapps/libraryfolders.vdf");
+        let file = root.join("steamapps").join("libraryfolders.vdf");
         if let Ok(text) = fs::read_to_string(&file) {
             found.extend(library_paths(&text));
         }
@@ -111,12 +101,18 @@ fn libraries() -> Vec<PathBuf> {
     unique_dirs(found)
 }
 
-/// Folders that exist, each once however it was reached.
+/// Folders that exist, each once however it was reached. They're kept as
+/// written: on Windows a resolved path is a `\\?\` one, which other path
+/// pieces can't simply be joined onto.
 fn unique_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     let mut seen = BTreeSet::new();
     dirs.into_iter()
-        .filter_map(|dir| dir.canonicalize().ok())
-        .filter(|dir| dir.is_dir() && seen.insert(dir.clone()))
+        .filter(|dir| {
+            dir.is_dir()
+                && dir
+                    .canonicalize()
+                    .is_ok_and(|resolved| seen.insert(resolved))
+        })
         .collect()
 }
 
@@ -157,7 +153,7 @@ fn manifest_game(text: &str, library: &Path) -> Option<SteamGame> {
             .and_then(Vdf::as_str)
             .unwrap_or(dir)
             .to_owned(),
-        install_dir: library.join("steamapps/common").join(dir),
+        install_dir: library.join("steamapps").join("common").join(dir),
         library: library.to_path_buf(),
     })
 }
@@ -342,10 +338,14 @@ mod tests {
             game.install_dir,
             Path::new("/mnt/nvme/SteamLibrary/steamapps/common/Granblue Fantasy Relink")
         );
-        assert_eq!(
-            game.prefix(),
-            Path::new("/mnt/nvme/SteamLibrary/steamapps/compatdata/881020/pfx")
-        );
+        if platform::GAMES_RUN_IN_WINE {
+            assert_eq!(
+                game.prefix().as_deref(),
+                Some(Path::new(
+                    "/mnt/nvme/SteamLibrary/steamapps/compatdata/881020/pfx"
+                ))
+            );
+        }
     }
 
     #[test]

@@ -228,6 +228,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn atomic_write_replaces_symlink() {
         let dir = temp_dir("atomic");
         fs::write(dir.join("target"), "original").unwrap();

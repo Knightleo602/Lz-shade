@@ -16,6 +16,7 @@ pub mod ini;
 pub mod install;
 pub mod paths;
 pub mod pe;
+pub mod platform;
 pub mod report;
 pub mod repos;
 pub mod reshade;

@@ -20,10 +20,16 @@ use serde::{Deserialize, Serialize};
 use crate::repos::Repo;
 use crate::state::State;
 use crate::steam::SteamGame;
-use crate::{fsutil, paths, pe};
+use crate::{fsutil, paths, pe, platform};
 
 /// Ready-made game files that `lzshade game add <id>` starts from, by id.
+/// Their scripts are shell on Linux and PowerShell on Windows, so each
+/// platform has its own.
+#[cfg(not(windows))]
 pub const TEMPLATES: &[(&str, &str)] = &[("ffxiv", include_str!("../../../games/ffxiv.yaml"))];
+#[cfg(windows)]
+pub const TEMPLATES: &[(&str, &str)] =
+    &[("ffxiv", include_str!("../../../games/windows/ffxiv.yaml"))];
 
 /// The ready-made file for `id`, if lzshade ships one.
 pub fn template(id: &str) -> Option<&'static str> {
@@ -54,16 +60,20 @@ pub struct GameConfig {
     /// ReShade.ini settings to fill in when they're missing.
     pub reshade_ini: Vec<IniSetting>,
     pub hooks: Hooks,
+    /// The program and arguments the scripts run with, the script going
+    /// last; `None` for the platform's own (`sh -c`, or PowerShell).
+    pub shell: Option<Vec<String>>,
 }
 
 /// How lzshade finds a game's install folder and Wine prefix. A file uses
-/// one of `steam`, `install_dir` and `script`; `prefix` goes with
-/// `install_dir`, and with the others it replaces the prefix they find.
+/// one of `steam`, `install_dir` and `script`. On Linux `prefix` goes with
+/// `install_dir`, and with the others it replaces the prefix they find; on
+/// Windows there's no prefix.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Locate {
-    /// A Steam app id: the folder comes from Steam's library files and the
-    /// prefix is Proton's.
+    /// A Steam app id: the folder comes from Steam's library files, and on
+    /// Linux the prefix is Proton's.
     pub steam: Option<u32>,
     /// The install folder, for a game outside Steam.
     pub install_dir: Option<PathBuf>,
@@ -74,7 +84,8 @@ pub struct Locate {
     pub script: Option<String>,
 }
 
-/// Shell scripts a game's file can run, each with `sh -c` in the game folder.
+/// Scripts a game's file can run, each in the game folder with the file's
+/// `shell` (`sh -c` on Linux, PowerShell on Windows, by default).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hooks {
@@ -142,6 +153,7 @@ struct RawConfig {
     reshade_ini: BTreeMap<String, BTreeMap<String, Scalar>>,
     #[serde(default)]
     hooks: Hooks,
+    shell: Option<Vec<String>>,
 }
 
 fn yes() -> bool {
@@ -195,6 +207,13 @@ impl RawConfig {
             );
         }
         let locate = self.locate.checked()?;
+        if self.shell.as_ref().is_some_and(|shell| {
+            shell
+                .first()
+                .is_none_or(|program| program.trim().is_empty())
+        }) {
+            bail!("`shell` needs a program, like [bash, -c]");
+        }
 
         let mut repos: Vec<Repo> = Vec::new();
         for entry in self.repos {
@@ -236,6 +255,7 @@ impl RawConfig {
             repos,
             reshade_ini,
             hooks: self.hooks,
+            shell: self.shell,
         })
     }
 }
@@ -253,7 +273,7 @@ impl Locate {
             0 => bail!("`locate` needs one of `steam`, `install_dir` or `script`"),
             _ => bail!("`locate` takes only one of `steam`, `install_dir` or `script`"),
         }
-        if self.install_dir.is_some() && self.prefix.is_none() {
+        if platform::GAMES_RUN_IN_WINE && self.install_dir.is_some() && self.prefix.is_none() {
             bail!("`locate` has an `install_dir` but no `prefix`");
         }
         Ok(Locate {
@@ -508,6 +528,7 @@ pub fn yaml_str(value: &str) -> String {
 }
 
 /// The help at the end of every game file lzshade writes.
+#[cfg(not(windows))]
 const MORE_SETTINGS: &str = "\
 # More that can go in a game's file (see lzshade's README):
 #
@@ -523,7 +544,35 @@ const MORE_SETTINGS: &str = "\
 #   after_update: ...   # after it has
 #   on_launch: ...      # each game start, before ReShade loads shaders
 #   after_uninstall: ...
+#
+# shell: [bash, -c]     # what runs the scripts, instead of sh -c
 ";
+#[cfg(windows)]
+const MORE_SETTINGS: &str = "\
+# More that can go in a game's file (see lzshade's README):
+#
+# gposingway: true      # gposingway's shaders and presets (made for FFXIV)
+#
+# reshade_ini:          # ReShade.ini settings, filled in when missing
+#   GENERAL:
+#     PerformanceMode: 1
+#
+# hooks:                # PowerShell scripts, run in the game folder
+#   before_update: ...  # before lzshade changes the game's files
+#   after_update: ...   # after it has
+#   on_launch: ...      # each game start, before ReShade loads shaders
+#   after_uninstall: ...
+#
+# shell: [cmd, /C]      # what runs the scripts, instead of PowerShell
+";
+
+/// What a Steam game's file says about finding it.
+const STEAM_LOCATE_NOTE: &str = if platform::GAMES_RUN_IN_WINE {
+    "# Steam finds the game's folder, and the Wine prefix is Proton's, which\n\
+     # exists once the game has been started from Steam.\n"
+} else {
+    "# Steam finds the game's folder.\n"
+};
 
 /// The file for a game added from Steam.
 pub fn steam_file(name: &str, app_id: u32, exe: &Path, repos: &[Repo], gposingway: bool) -> String {
@@ -540,8 +589,7 @@ pub fn steam_file(name: &str, app_id: u32, exe: &Path, repos: &[Repo], gposingwa
          # dxgi.dll.\n\
          exe: {}\n\
          \n\
-         # Steam finds the game's folder, and the Wine prefix is Proton's, which\n\
-         # exists once the game has been started from Steam.\n\
+         {STEAM_LOCATE_NOTE}\
          locate:\n\
          \x20 steam: {app_id}\n\
          \n",
@@ -961,7 +1009,6 @@ hooks:
         for (extra, why) in [
             ("locate: {}\n", "one of"),
             ("locate: {steam: 1, script: x}\n", "only one"),
-            ("locate: {install_dir: /g}\n", "no `prefix`"),
             ("locate: {steam: 1}\ngposingwya: true\n", "gposingwya"),
             ("locate: {steam: 1}\nhooks: {on_start: x}\n", "on_start"),
             ("locate: {steam: 1}\nrepos: [gitlab.com/a/b]\n", "GitHub"),
@@ -970,9 +1017,26 @@ hooks:
             let err = format!("{:#}", parse(&format!("{base}{extra}")).unwrap_err());
             assert!(err.contains(why), "{extra:?} gave {err:?}");
         }
+        if platform::GAMES_RUN_IN_WINE {
+            let err = format!(
+                "{:#}",
+                parse(&format!("{base}locate: {{install_dir: /g}}\n")).unwrap_err()
+            );
+            assert!(err.contains("no `prefix`"), "{err}");
+        }
         let err = format!(
             "{:#}",
-            parse("name: G\nexe: /abs/g.exe\nlocate: {steam: 1}\n").unwrap_err()
+            parse(&format!("{base}locate: {{steam: 1}}\nshell: []\n")).unwrap_err()
+        );
+        assert!(err.contains("needs a program"), "{err}");
+        let err = format!(
+            "{:#}",
+            parse(if cfg!(windows) {
+                "name: G\nexe: 'C:/abs/g.exe'\nlocate: {steam: 1}\n"
+            } else {
+                "name: G\nexe: /abs/g.exe\nlocate: {steam: 1}\n"
+            })
+            .unwrap_err()
         );
         assert!(err.contains("inside the game's folder"), "{err}");
     }

@@ -12,8 +12,10 @@ pub fn data_dir() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("LZSHADE_DATA_DIR").filter(|dir| !dir.is_empty()) {
         return Ok(PathBuf::from(dir));
     }
-    Ok(dirs::data_dir()
-        .context("could not work out the XDG data directory")?
+    // ~/.local/share on Linux; %LOCALAPPDATA% on Windows, since downloads
+    // are large and shouldn't roam.
+    Ok(dirs::data_local_dir()
+        .context("could not work out the data directory")?
         .join("lzshade"))
 }
 

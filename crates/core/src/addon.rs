@@ -12,13 +12,12 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
 use crate::install::Action;
-use crate::{fsutil, ini, paths};
+use crate::{fsutil, ini, paths, platform};
 
 pub const FILE_NAME: &str = "lzshade.addon64";
 pub const SECTION: &str = "LZSHADE";
@@ -39,7 +38,7 @@ pub const EMBEDDED: Option<&[u8]> = None;
 
 /// Where the copy of lzshade that the add-on runs is kept.
 pub fn helper_path() -> Result<PathBuf> {
-    Ok(paths::data_dir()?.join("bin/lzshade"))
+    Ok(paths::data_dir()?.join("bin").join(platform::BINARY_NAME))
 }
 
 /// What the add-on, its copy of lzshade and its settings in a game folder
@@ -152,8 +151,7 @@ fn copy_self_to(helper: &Path) -> Result<()> {
         .context("helper path has no parent folder")?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     fsutil::write_atomic(helper, &bytes)?;
-    fs::set_permissions(helper, fs::Permissions::from_mode(0o755))
-        .with_context(|| format!("making {} executable", helper.display()))
+    platform::make_executable(helper)
 }
 
 /// ReShade.ini's text, or nothing if it doesn't exist yet.

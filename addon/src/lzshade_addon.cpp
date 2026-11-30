@@ -3,8 +3,9 @@
 //
 // ReShade loads this from the game folder whichever launcher started the
 // game, as the game creates its Direct3D device. If `[LZSHADE] AutoUpdate` in
-// ReShade.ini is on, it starts the native Linux lzshade named by
-// `[LZSHADE] Command` (Wine can start Linux programs) in the background.
+// ReShade.ini is on, it starts lzshade, named by `[LZSHADE] Command`, in the
+// background: on Windows the Windows lzshade, and under Wine on Linux the
+// Linux one (Wine can start Linux programs).
 //
 // ReShade loads shaders on the first frame after it sets up its effect
 // runtime, which it announces with init_effect_runtime. The add-on holds that
@@ -15,9 +16,10 @@
 // A check that takes too long (a slow network) stops holding the game, and
 // lzshade then leaves installing to the next start.
 //
-// lzshade talks to the add-on over a loopback socket rather than a pipe: Wine
-// gives a Linux program started from a process without a console, like the
-// game, /dev/null for stdin and stdout. The socket closing says lzshade is done.
+// On Windows lzshade talks to the add-on through pipes on its stdin and
+// stdout. Under Wine it uses a loopback socket instead: Wine gives a Linux
+// program started from a process without a console, like the game,
+// /dev/null for stdin and stdout. Either closing says lzshade is done.
 //
 // Built by crates/core/build.rs with mingw-w64 and embedded in lzshade.
 
@@ -32,6 +34,7 @@
 
 #include <atomic>
 #include <string>
+#include <vector>
 
 // ReShade reads these exports for the Add-ons tab.
 extern "C"
@@ -226,8 +229,8 @@ namespace
 			text.erase(text.size() - suffix.size());
 	}
 
-	// The game folder, as a Linux path.
-	std::string game_dir(unix_name_fn convert)
+	// The folder this add-on (and so ReShade and the game) is in.
+	std::wstring module_dir()
 	{
 		WCHAR path[MAX_PATH * 4] = {};
 		const DWORD length = GetModuleFileNameW(g_module, path, ARRAYSIZE(path));
@@ -235,7 +238,7 @@ namespace
 			return {};
 		std::wstring dir = path;
 		dir.erase(dir.find_last_of(L"\\/"));
-		return to_unix(convert, dir);
+		return dir;
 	}
 
 	// The Wine prefix the game runs in, worked out from where C: points.
@@ -254,8 +257,46 @@ namespace
 		return L"\"" + arg + L"\"";
 	}
 
+	// How lzshade's output reaches the add-on and the add-on's answers reach
+	// lzshade: a pipe on Windows, a loopback socket under Wine.
+	struct channel
+	{
+		virtual ~channel() = default;
+		// Up to `size` bytes into `buffer`; 0 once lzshade is done.
+		virtual int receive(char *buffer, int size) = 0;
+		virtual void send(const char *text, int size) = 0;
+	};
+
+	struct socket_channel : channel
+	{
+		SOCKET connection;
+		explicit socket_channel(SOCKET connection) : connection(connection) {}
+		int receive(char *buffer, int size) override
+		{
+			const int received = recv(connection, buffer, size, 0);
+			return received > 0 ? received : 0;
+		}
+		void send(const char *text, int size) override { ::send(connection, text, size, 0); }
+	};
+
+	struct pipe_channel : channel
+	{
+		HANDLE from_lzshade, to_lzshade;
+		pipe_channel(HANDLE from_lzshade, HANDLE to_lzshade) : from_lzshade(from_lzshade), to_lzshade(to_lzshade) {}
+		int receive(char *buffer, int size) override
+		{
+			DWORD received = 0;
+			return ReadFile(from_lzshade, buffer, static_cast<DWORD>(size), &received, nullptr) ? static_cast<int>(received) : 0;
+		}
+		void send(const char *text, int size) override
+		{
+			DWORD written = 0;
+			WriteFile(to_lzshade, text, static_cast<DWORD>(size), &written, nullptr);
+		}
+	};
+
 	// Handles one line from lzshade. Returns false for control lines.
-	bool handle_line(SOCKET connection, const std::string &line)
+	bool handle_line(channel &lzshade, const std::string &line)
 	{
 		if (!starts_with(line, CONTROL))
 		{
@@ -275,7 +316,7 @@ namespace
 				set_progress("lzshade: updating", "Starting...");
 			else
 				log(reshade::log::level::warning, "ReShade is already loading shaders; leaving the update for the next start");
-			send(connection, go ? "go\n" : "later\n", go ? 3 : 6, 0);
+			lzshade.send(go ? "go\n" : "later\n", go ? 3 : 6);
 		}
 		else if (starts_with(control, "progress "))
 		{
@@ -286,10 +327,71 @@ namespace
 		return false;
 	}
 
-	// Listens on a free loopback port, starts lzshade pointed at it, and
-	// handles what it sends until it closes the connection.
-	void run_and_read(const std::wstring &exe, const std::string &game, const std::string &pfx, const std::string &command)
+	// Handles what lzshade sends until it's done, then shows the result.
+	void read_lines(channel &lzshade)
 	{
+		std::string pending, last_line;
+		char buffer[4096];
+		int received = 0;
+		while ((received = lzshade.receive(buffer, sizeof(buffer))) > 0)
+		{
+			pending.append(buffer, received);
+			for (size_t end; (end = pending.find('\n')) != std::string::npos; pending.erase(0, end + 1))
+			{
+				std::string line = pending.substr(0, end);
+				if (!line.empty() && line.back() == '\r')
+					line.pop_back();
+				if (!line.empty() && handle_line(lzshade, line))
+					last_line = line;
+			}
+		}
+		if (!pending.empty() && handle_line(lzshade, pending))
+			last_line = pending;
+
+		set_status(last_line.empty() ? "Done." : last_line);
+		if (starts_with(last_line, "Update failed"))
+			show_result("lzshade: update failed", last_line.substr(std::min<size_t>(last_line.size(), 15)), ERROR_SHOWN_MS);
+		else if (!last_line.empty() && last_line != "Everything is up to date.")
+			show_result(g_phase == phase::installing ? "lzshade: updated" : "lzshade", last_line, RESULT_SHOWN_MS);
+	}
+
+	void could_not_start(const std::string &command, const std::string &why)
+	{
+		set_status("Couldn't start " + command + "; run `lzshade install` again.");
+		log(reshade::log::level::error, "couldn't start " + command + " (" + why + ")");
+	}
+
+	// Under Wine: a Linux lzshade gets nothing on stdin and stdout when the
+	// game starts it, so the add-on listens on a free loopback port, starts
+	// lzshade pointed at it, and handles what it sends until it closes the
+	// connection.
+	void run_under_wine(const std::string &command)
+	{
+		const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+		const auto unix_name = reinterpret_cast<unix_name_fn>(GetProcAddress(kernel32, "wine_get_unix_file_name"));
+		const auto dos_name = reinterpret_cast<dos_name_fn>(GetProcAddress(kernel32, "wine_get_dos_file_name"));
+		if (unix_name == nullptr || dos_name == nullptr)
+		{
+			set_status("ReShade.ini names a Linux lzshade, but the game isn't running under Wine.");
+			log(reshade::log::level::warning, "[LZSHADE] Command is a Linux path, but this isn't Wine; skipping the update");
+			return;
+		}
+		const std::string game = to_unix(unix_name, module_dir());
+		const std::string pfx = prefix(unix_name);
+		const std::wstring exe = to_dos(dos_name, command);
+		if (game.empty() || pfx.empty() || exe.empty())
+		{
+			set_status("Couldn't work out the game or Wine prefix folders.");
+			log(reshade::log::level::error, "couldn't work out the game folder, Wine prefix or lzshade path");
+			return;
+		}
+
+		WSADATA wsa;
+		if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+		{
+			set_status("Couldn't start lzshade: no network sockets.");
+			return;
+		}
 		const SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 		sockaddr_in address = {};
 		address.sin_family = AF_INET;
@@ -304,6 +406,7 @@ namespace
 				closesocket(listener);
 			set_status("Couldn't start lzshade: no loopback socket.");
 			log(reshade::log::level::error, "couldn't open a loopback socket (error " + std::to_string(WSAGetLastError()) + ")");
+			WSACleanup();
 			return;
 		}
 
@@ -319,8 +422,8 @@ namespace
 		if (!CreateProcessW(exe.c_str(), command_line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process))
 		{
 			closesocket(listener);
-			set_status("Couldn't start " + command + "; run `lzshade install` again.");
-			log(reshade::log::level::error, "couldn't start " + command + " (error " + std::to_string(GetLastError()) + ")");
+			could_not_start(command, "error " + std::to_string(GetLastError()));
+			WSACleanup();
 			return;
 		}
 		// Wine hands back no handles for a Linux program, but close any.
@@ -339,65 +442,100 @@ namespace
 		{
 			set_status(command + " didn't respond; run `lzshade install` again.");
 			log(reshade::log::level::error, command + " didn't connect back; is it still there?");
+			WSACleanup();
 			return;
 		}
-
-		std::string pending, last_line;
-		char buffer[4096];
-		int received = 0;
-		while ((received = recv(connection, buffer, sizeof(buffer), 0)) > 0)
-		{
-			pending.append(buffer, received);
-			for (size_t end; (end = pending.find('\n')) != std::string::npos; pending.erase(0, end + 1))
-			{
-				std::string line = pending.substr(0, end);
-				if (!line.empty() && line.back() == '\r')
-					line.pop_back();
-				if (!line.empty() && handle_line(connection, line))
-					last_line = line;
-			}
-		}
-		if (!pending.empty() && handle_line(connection, pending))
-			last_line = pending;
+		socket_channel lzshade(connection);
+		read_lines(lzshade);
 		closesocket(connection);
-
-		set_status(last_line.empty() ? "Done." : last_line);
-		if (starts_with(last_line, "Update failed"))
-			show_result("lzshade: update failed", last_line.substr(std::min<size_t>(last_line.size(), 15)), ERROR_SHOWN_MS);
-		else if (!last_line.empty() && last_line != "Everything is up to date.")
-			show_result(g_phase == phase::installing ? "lzshade: updated" : "lzshade", last_line, RESULT_SHOWN_MS);
+		WSACleanup();
 	}
 
+	// On Windows (or a Windows lzshade under Wine): lzshade runs with pipes
+	// for stdin and stdout, without a console window, and inherits only those.
+	void run_native(const std::string &command)
+	{
+		const std::wstring exe = widen(command);
+		const std::wstring game = module_dir();
+		if (game.empty())
+		{
+			set_status("Couldn't work out the game folder.");
+			return;
+		}
+
+		SECURITY_ATTRIBUTES inheritable = { sizeof(inheritable), nullptr, TRUE };
+		HANDLE from_lzshade = nullptr, lzshade_stdout = nullptr, lzshade_stdin = nullptr, to_lzshade = nullptr;
+		if (!CreatePipe(&from_lzshade, &lzshade_stdout, &inheritable, 0))
+		{
+			could_not_start(command, "no pipe, error " + std::to_string(GetLastError()));
+			return;
+		}
+		if (!CreatePipe(&lzshade_stdin, &to_lzshade, &inheritable, 0))
+		{
+			CloseHandle(from_lzshade);
+			CloseHandle(lzshade_stdout);
+			could_not_start(command, "no pipe, error " + std::to_string(GetLastError()));
+			return;
+		}
+		// The add-on's own ends stay here.
+		SetHandleInformation(from_lzshade, HANDLE_FLAG_INHERIT, 0);
+		SetHandleInformation(to_lzshade, HANDLE_FLAG_INHERIT, 0);
+
+		// Hand lzshade its two pipe ends and nothing else the game has open.
+		HANDLE inherited[] = { lzshade_stdin, lzshade_stdout };
+		SIZE_T list_size = 0;
+		InitializeProcThreadAttributeList(nullptr, 1, 0, &list_size);
+		// Pointer-aligned storage for the list.
+		std::vector<ULONG_PTR> list_storage(list_size / sizeof(ULONG_PTR) + 1);
+		auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(list_storage.data());
+		const bool limited = list_size != 0 &&
+			InitializeProcThreadAttributeList(list, 1, 0, &list_size) &&
+			UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, sizeof(inherited), nullptr, nullptr);
+
+		STARTUPINFOEXW startup = {};
+		startup.StartupInfo.cb = limited ? sizeof(startup) : sizeof(startup.StartupInfo);
+		startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+		startup.StartupInfo.hStdInput = lzshade_stdin;
+		startup.StartupInfo.hStdOutput = lzshade_stdout;
+		startup.StartupInfo.hStdError = lzshade_stdout;
+		startup.lpAttributeList = limited ? list : nullptr;
+
+		std::wstring command_line = quote(exe) + L" update --on-launch --game-path " + quote(game);
+		set_status("Checking for updates...");
+		log(reshade::log::level::info, "running " + command + " update --on-launch");
+		PROCESS_INFORMATION process = {};
+		const DWORD flags = CREATE_NO_WINDOW | (limited ? EXTENDED_STARTUPINFO_PRESENT : 0);
+		const BOOL started = CreateProcessW(exe.c_str(), command_line.data(), nullptr, nullptr, TRUE, flags, nullptr, nullptr, &startup.StartupInfo, &process);
+		const DWORD error = GetLastError();
+		if (limited)
+			DeleteProcThreadAttributeList(list);
+		// lzshade has its own copies now; ours would keep the pipe open.
+		CloseHandle(lzshade_stdin);
+		CloseHandle(lzshade_stdout);
+		if (!started)
+		{
+			CloseHandle(from_lzshade);
+			CloseHandle(to_lzshade);
+			could_not_start(command, "error " + std::to_string(error));
+			return;
+		}
+		CloseHandle(process.hThread);
+
+		pipe_channel lzshade(from_lzshade, to_lzshade);
+		read_lines(lzshade);
+		CloseHandle(to_lzshade);
+		CloseHandle(from_lzshade);
+		CloseHandle(process.hProcess);
+	}
+
+	// A Linux path (as lzshade on Linux writes it) means the Linux lzshade,
+	// run through Wine; anything else is a Windows program.
 	void run_update(const std::string &command)
 	{
-		const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
-		const auto unix_name = reinterpret_cast<unix_name_fn>(GetProcAddress(kernel32, "wine_get_unix_file_name"));
-		const auto dos_name = reinterpret_cast<dos_name_fn>(GetProcAddress(kernel32, "wine_get_dos_file_name"));
-		if (unix_name == nullptr || dos_name == nullptr)
-		{
-			set_status("Not running under Wine, so lzshade can't run.");
-			log(reshade::log::level::warning, "not running under Wine; skipping the update");
-			return;
-		}
-
-		const std::string game = game_dir(unix_name);
-		const std::string pfx = prefix(unix_name);
-		const std::wstring exe = to_dos(dos_name, command);
-		if (game.empty() || pfx.empty() || exe.empty())
-		{
-			set_status("Couldn't work out the game or Wine prefix folders.");
-			log(reshade::log::level::error, "couldn't work out the game folder, Wine prefix or lzshade path");
-			return;
-		}
-
-		WSADATA wsa;
-		if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
-		{
-			set_status("Couldn't start lzshade: no network sockets.");
-			return;
-		}
-		run_and_read(exe, game, pfx, command);
-		WSACleanup();
+		if (command[0] == '/')
+			run_under_wine(command);
+		else
+			run_native(command);
 	}
 
 	DWORD WINAPI update_thread(LPVOID command)

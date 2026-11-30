@@ -103,18 +103,20 @@ fn describe_new(config: &GameConfig, steam_game: Option<&SteamGame>) {
         Ok(install) => {
             row("game folder", &install.game_dir.display().to_string());
             row("exe", &install.exe_name);
-            row(
-                "wine prefix",
-                &if install.prefix.is_dir() {
-                    install.prefix.display().to_string()
-                } else {
-                    format!(
-                        "{} (not there yet; {})",
-                        install.prefix.display(),
-                        install.prefix_hint()
-                    )
-                },
-            );
+            if let Some(prefix) = &install.prefix {
+                row(
+                    "wine prefix",
+                    &if prefix.is_dir() {
+                        prefix.display().to_string()
+                    } else {
+                        format!(
+                            "{} (not there yet; {})",
+                            prefix.display(),
+                            install.prefix_hint()
+                        )
+                    },
+                );
+            }
         }
         Err(err) => row("game folder", &format!("not found yet: {err:#}")),
     }

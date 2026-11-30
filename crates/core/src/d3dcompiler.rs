@@ -34,9 +34,13 @@ pub const FIREFOX_ZIP_SHA256: &str =
 const DLL_IN_ZIP: &str = "firefox/d3dcompiler_47.dll";
 pub const DLL_SHA256: &str = "0427b16ffb7d2f6f2d611cc9f0520f42c70bcbfbdc2fc0d47e8735fd1c79a308";
 
-/// What's in the prefix's system32 right now. Anything but `Native` needs fixing.
+/// What's in the prefix's system32 right now. Anything but `Native` needs
+/// fixing. Without a prefix (on Windows) it's the system's own, so `Native`.
 pub fn status(install: &GameInstall) -> io::Result<DllKind> {
-    wine::dll_kind(&install.system32().join(DLL_NAME))
+    match install.system32() {
+        Some(system32) => wine::dll_kind(&system32.join(DLL_NAME)),
+        None => Ok(DllKind::Native),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +54,9 @@ pub enum Outcome {
 /// Puts the native DLL into the prefix's system32, unless a native one is
 /// already there.
 pub fn install(install: &GameInstall, reporter: &dyn Reporter) -> Result<Outcome> {
-    let system32 = install.system32();
+    let Some(system32) = install.system32() else {
+        return Ok(Outcome::AlreadyNative);
+    };
     if !system32.is_dir() {
         bail!(
             "{} doesn't exist; {}",
@@ -89,10 +95,10 @@ pub enum Removal {
 /// prefix had none. Only acts when `owned` (lzshade installed it) and the
 /// file is still exactly lzshade's DLL.
 pub fn uninstall(install: &GameInstall, owned: bool, backup: Option<&Path>) -> Result<Removal> {
-    if !owned {
+    let (true, Some(system32)) = (owned, install.system32()) else {
         return Ok(Removal::LeftAlone);
-    }
-    let target = install.system32().join(DLL_NAME);
+    };
+    let target = system32.join(DLL_NAME);
     let bytes = match fs::read(&target) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Removal::LeftAlone),

@@ -18,7 +18,9 @@ pub struct Status {
     /// `None` when the game folder isn't there, for example because its
     /// drive isn't mounted.
     pub game: Option<GameDirStatus>,
-    pub d3dcompiler: DllKind,
+    /// What's in the prefix's system32; `None` when lzshade doesn't look
+    /// after it (no prefix, or the game's file turns it off).
+    pub d3dcompiler: Option<DllKind>,
     /// Whether lzshade has a record of installing this game.
     pub installed: bool,
     /// The gposingway version lzshade last installed.
@@ -69,7 +71,11 @@ pub fn collect(install: GameInstall) -> Result<Status> {
     } else {
         None
     };
-    let d3dcompiler = d3dcompiler::status(&install).context("checking d3dcompiler_47.dll")?;
+    let d3dcompiler = if install.manages_d3dcompiler() {
+        Some(d3dcompiler::status(&install).context("checking d3dcompiler_47.dll")?)
+    } else {
+        None
+    };
     let state = State::load(&install.id)?;
     let repos = install
         .repos
