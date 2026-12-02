@@ -27,21 +27,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::backups::{self, Backup};
 use crate::game::GameInstall;
-use crate::games::{GameConfig, is_valid_id};
+use crate::games::{GameConfig, is_valid_id, overlay, required};
+use crate::platform::Os;
 use crate::report::Reporter;
 use crate::reshade::SearchPaths;
-use crate::{archive, download, fsutil, hooks, paths, platform};
+use crate::{archive, download, fsutil, hooks, paths};
 
-/// Packs lzshade ships, by name. Their scripts are shell on Linux and
-/// PowerShell on Windows, so each platform has its own.
-#[cfg(not(windows))]
+/// Packs lzshade ships, by name. Each works on Linux and Windows, with a
+/// block of settings for each.
 pub const BUNDLED: &[(&str, &str)] =
     &[("gposingway", include_str!("../../../packs/gposingway.yaml"))];
-#[cfg(windows)]
-pub const BUNDLED: &[(&str, &str)] = &[(
-    "gposingway",
-    include_str!("../../../packs/windows/gposingway.yaml"),
-)];
 
 /// One pack, as its file describes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -119,64 +114,146 @@ impl Origin {
     }
 }
 
-/// A pack's file as written.
-#[derive(Debug, Deserialize)]
+/// A pack's file as written: settings for every system, then optional
+/// `linux:` and `windows:` blocks with the same keys, whose settings win on
+/// that system.
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPack {
-    games: GameMatch,
-    check: String,
-    #[serde(default)]
-    folders: Vec<String>,
-    #[serde(default)]
-    if_missing: Vec<String>,
+    games: Option<RawGameMatch>,
+    check: Option<String>,
+    folders: Option<Vec<String>>,
+    if_missing: Option<Vec<String>>,
     backup: Option<Vec<String>>,
-    #[serde(default)]
-    search_paths: SearchPaths,
+    search_paths: Option<RawSearchPaths>,
     shell: Option<Vec<String>>,
+    linux: Option<Box<RawPack>>,
+    windows: Option<Box<RawPack>>,
+}
+
+/// `games:` as written, so a system's block can replace one list of it.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGameMatch {
+    exe: Option<Vec<String>>,
+    steam: Option<Vec<u32>>,
+    id: Option<Vec<String>>,
+}
+
+/// `search_paths:` as written, so a system's block can replace one list of it.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSearchPaths {
+    effects: Option<Vec<String>>,
+    textures: Option<Vec<String>>,
 }
 
 impl Pack {
-    /// Reads a pack's file. `name` is its file's name.
+    /// Reads a pack's file for the system lzshade runs on. `name` is its
+    /// file's name.
     pub fn parse(name: &str, origin: Origin, text: &str) -> Result<Self> {
+        Self::parse_for(Os::CURRENT, name, origin, text)
+    }
+
+    /// Reads a pack's file as it reads on `os`: its settings with that
+    /// system's block laid over them.
+    pub fn parse_for(os: Os, name: &str, origin: Origin, text: &str) -> Result<Self> {
         let what = origin.describe(name);
         let raw: RawPack = serde_saphyr::from_str(text)
             .map_err(|err| anyhow::anyhow!("{err}"))
             .with_context(|| format!("reading {what}"))?;
-        raw.checked(name, origin)
+        raw.for_os(os)
+            .and_then(|raw| raw.checked(name, origin, os))
             .with_context(|| format!("in {what}"))
     }
 }
 
 impl RawPack {
-    fn checked(self, name: &str, origin: Origin) -> Result<Pack> {
+    /// The settings for `os`: its block, if the file has one, laid over the
+    /// rest. A value the block sets replaces this one; `games` and
+    /// `search_paths` are merged list by list instead.
+    fn for_os(mut self, os: Os) -> Result<RawPack> {
+        let linux = self.linux.take();
+        let windows = self.windows.take();
+        for (key, block) in [("linux", &linux), ("windows", &windows)] {
+            if block
+                .as_ref()
+                .is_some_and(|block| block.linux.is_some() || block.windows.is_some())
+            {
+                bail!("`{key}:` can't hold another `linux:` or `windows:` block");
+            }
+        }
+        let Some(over) = (match os {
+            Os::Linux => linux,
+            Os::Windows => windows,
+        }) else {
+            return Ok(self);
+        };
+        Ok(RawPack {
+            games: overlay(self.games, over.games, |base, over| RawGameMatch {
+                exe: over.exe.or(base.exe),
+                steam: over.steam.or(base.steam),
+                id: over.id.or(base.id),
+            }),
+            check: over.check.or(self.check),
+            folders: over.folders.or(self.folders),
+            if_missing: over.if_missing.or(self.if_missing),
+            backup: over.backup.or(self.backup),
+            search_paths: overlay(self.search_paths, over.search_paths, |base, over| {
+                RawSearchPaths {
+                    effects: over.effects.or(base.effects),
+                    textures: over.textures.or(base.textures),
+                }
+            }),
+            shell: over.shell.or(self.shell),
+            linux: None,
+            windows: None,
+        })
+    }
+
+    fn checked(self, name: &str, origin: Origin, os: Os) -> Result<Pack> {
+        let games = required(self.games, "games", os)?;
+        let games = GameMatch {
+            exe: games.exe.unwrap_or_default(),
+            steam: games.steam.unwrap_or_default(),
+            id: games.id.unwrap_or_default(),
+        };
+        let check = required(self.check, "check", os)?;
+        let folders = self.folders.unwrap_or_default();
+        let if_missing = self.if_missing.unwrap_or_default();
+        let search_paths = self.search_paths.unwrap_or_default();
+        let search_paths = SearchPaths {
+            effects: search_paths.effects.unwrap_or_default(),
+            textures: search_paths.textures.unwrap_or_default(),
+        };
         if !is_valid_id(name) {
             bail!(
                 "a pack's name (its file's name) should be lower-case letters, digits, '-' and '_', not {name:?}"
             );
         }
-        if self.games.is_empty() {
+        if games.is_empty() {
             bail!("`games` needs an `exe`, `steam` or `id` to say which games get the pack");
         }
-        if self.check.trim().is_empty() {
+        if check.trim().is_empty() {
             bail!("`check` is empty");
         }
-        if self.folders.is_empty() && self.if_missing.is_empty() {
+        if folders.is_empty() && if_missing.is_empty() {
             bail!("it needs `folders` or `if_missing`, to say what goes into the game folder");
         }
-        for folder in &self.folders {
+        for folder in &folders {
             let path = Path::new(folder);
             if !archive::is_plain_relative(path) || path.components().count() != 1 {
                 bail!("folder {folder:?} should be one folder name at the top of the zip");
             }
         }
-        for file in &self.if_missing {
+        for file in &if_missing {
             if !archive::is_plain_relative(Path::new(file)) {
                 bail!("file {file:?} should be a path inside the zip");
             }
         }
         // Without a list, every folder is kept whole, the safe choice.
-        let backup = self.backup.unwrap_or_else(|| self.folders.clone());
-        if let Some(folder) = backup.iter().find(|folder| !self.folders.contains(folder)) {
+        let backup = self.backup.unwrap_or_else(|| folders.clone());
+        if let Some(folder) = backup.iter().find(|folder| !folders.contains(folder)) {
             bail!("`backup` lists {folder:?}, which isn't one of its `folders`");
         }
         let shell = match self.shell {
@@ -188,19 +265,20 @@ impl RawPack {
                 bail!("`shell` needs a program, like [bash, -c]")
             }
             Some(shell) => shell,
-            None => platform::SHELL
+            None => os
+                .default_shell()
                 .iter()
                 .map(|arg| (*arg).to_owned())
                 .collect(),
         };
         Ok(Pack {
             name: name.to_owned(),
-            games: self.games,
-            check: self.check,
-            folders: self.folders,
-            if_missing: self.if_missing,
+            games,
+            check,
+            folders,
+            if_missing,
             backup,
-            search_paths: self.search_paths,
+            search_paths,
             shell,
             origin,
         })
@@ -593,13 +671,78 @@ mod tests {
     }
 
     #[test]
+    fn a_systems_block_overrides_only_what_it_sets() {
+        let text = "\
+games: {exe: [g.exe], steam: [1]}
+check: echo shared
+folders: [shaders]
+search_paths: {effects: ['.\\shaders\\**'], textures: ['.\\tex\\**']}
+windows:
+  check: Write-Output windows
+  games: {steam: [2]}
+  search_paths: {textures: []}
+";
+        let linux = Pack::parse_for(Os::Linux, "p", Origin::Bundled, text).unwrap();
+        assert_eq!(linux.check, "echo shared");
+        assert_eq!(linux.games.steam, [1]);
+        assert_eq!(linux.shell, ["sh", "-c"]);
+
+        let windows = Pack::parse_for(Os::Windows, "p", Origin::Bundled, text).unwrap();
+        assert_eq!(windows.check, "Write-Output windows");
+        // `games` and `search_paths` merge list by list.
+        assert_eq!(windows.games.exe, ["g.exe"]);
+        assert_eq!(windows.games.steam, [2]);
+        assert_eq!(windows.search_paths.effects, [r".\shaders\**"]);
+        assert!(windows.search_paths.textures.is_empty());
+        assert_eq!(windows.shell[0], "powershell.exe");
+
+        let err = format!(
+            "{:#}",
+            Pack::parse_for(
+                Os::Linux,
+                "p",
+                Origin::Bundled,
+                "games: {exe: [g.exe]}\nfolders: [a]\nwindows: {check: x}\n"
+            )
+            .unwrap_err()
+        );
+        assert!(err.contains("`check` is missing"), "{err}");
+        let err = format!(
+            "{:#}",
+            Pack::parse(
+                "p",
+                Origin::Bundled,
+                "games: {exe: [g.exe]}\ncheck: x\nfolders: [a]\nlinux: {chek: y}\n"
+            )
+            .unwrap_err()
+        );
+        assert!(err.contains("chek"), "{err}");
+    }
+
+    #[test]
+    fn built_in_packs_read_on_every_system() {
+        for os in Os::ALL {
+            for (name, text) in BUNDLED {
+                let pack = Pack::parse_for(os, name, Origin::Bundled, text)
+                    .unwrap_or_else(|err| panic!("{name} on {}: {err:#}", os.key()));
+                assert!(!pack.check.trim().is_empty());
+                assert_eq!(pack.shell, os.default_shell());
+            }
+        }
+        let gposingway =
+            |os| Pack::parse_for(os, "gposingway", Origin::Bundled, BUNDLED[0].1).unwrap();
+        assert!(gposingway(Os::Linux).check.contains("curl"));
+        assert!(gposingway(Os::Windows).check.contains("Invoke-WebRequest"));
+    }
+
+    #[test]
     fn bundled_gposingway_reads() {
         let gposingway = &bundled()[0];
         assert_eq!(gposingway.name, "gposingway");
         assert_eq!(gposingway.origin, Origin::Bundled);
         assert_eq!(gposingway.folders, ["reshade-shaders", "reshade-presets"]);
         assert_eq!(gposingway.if_missing, ["ReShade.ini"]);
-        assert_eq!(gposingway.shell, platform::SHELL);
+        assert_eq!(gposingway.shell, crate::platform::SHELL);
     }
 
     #[test]

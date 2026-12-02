@@ -23,15 +23,7 @@ use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_
 
 pub const GAMES_RUN_IN_WINE: bool = false;
 
-/// Windows PowerShell, which every Windows 10 and 11 install has.
-pub const SHELL: &[&str] = &[
-    "powershell.exe",
-    "-NoProfile",
-    "-NonInteractive",
-    "-ExecutionPolicy",
-    "Bypass",
-    "-Command",
-];
+pub const SHELL: &[&str] = super::Os::Windows.default_shell();
 
 /// Whether a process running `exe_name` exists, by the exe name Windows
 /// lists for each process.

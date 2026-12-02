@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 
 pub const GAMES_RUN_IN_WINE: bool = true;
 
-pub const SHELL: &[&str] = &["sh", "-c"];
+pub const SHELL: &[&str] = super::Os::Linux.default_shell();
 
 /// Linux keeps the first 15 bytes of a process's name in `/proc/<pid>/comm`.
 const COMM_LEN: usize = 15;

@@ -30,6 +30,50 @@ mod windows;
 #[cfg(windows)]
 pub use windows::*;
 
+/// The systems game and pack files can have a block of settings for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Os {
+    Linux,
+    Windows,
+}
+
+impl Os {
+    /// The system lzshade was built for.
+    pub const CURRENT: Os = if cfg!(windows) {
+        Os::Windows
+    } else {
+        Os::Linux
+    };
+
+    /// Every system, for checking each one's block.
+    pub const ALL: [Os; 2] = [Os::Linux, Os::Windows];
+
+    /// What runs game and pack files' scripts there unless a file's `shell`
+    /// says otherwise: the program and arguments, the script going last.
+    pub const fn default_shell(self) -> &'static [&'static str] {
+        match self {
+            Os::Linux => &["sh", "-c"],
+            // Windows PowerShell, which every Windows 10 and 11 install has.
+            Os::Windows => &[
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+            ],
+        }
+    }
+
+    /// Its block's key in game and pack files.
+    pub fn key(self) -> &'static str {
+        match self {
+            Os::Linux => "linux",
+            Os::Windows => "windows",
+        }
+    }
+}
+
 /// lzshade's binary name, as the add-on runs it.
 pub const BINARY_NAME: &str = if cfg!(windows) {
     "lzshade.exe"

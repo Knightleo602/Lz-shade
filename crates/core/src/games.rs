@@ -19,19 +19,15 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::platform::{self, Os};
 use crate::repos::Repo;
 use crate::state::State;
 use crate::steam::SteamGame;
-use crate::{fsutil, paths, pe, platform};
+use crate::{fsutil, paths, pe};
 
 /// Ready-made game files that `lzshade game add <id>` starts from, by id.
-/// Their scripts are shell on Linux and PowerShell on Windows, so each
-/// platform has its own.
-#[cfg(not(windows))]
+/// Each works on Linux and Windows, with a block of settings for each.
 pub const TEMPLATES: &[(&str, &str)] = &[("ffxiv", include_str!("../../../games/ffxiv.yaml"))];
-#[cfg(windows)]
-pub const TEMPLATES: &[(&str, &str)] =
-    &[("ffxiv", include_str!("../../../games/windows/ffxiv.yaml"))];
 
 /// The ready-made file for `id`, if lzshade ships one.
 pub fn template(id: &str) -> Option<&'static str> {
@@ -65,6 +61,9 @@ pub struct GameConfig {
     /// The program and arguments the scripts run with, the script going
     /// last; `None` for the platform's own (`sh -c`, or PowerShell).
     pub shell: Option<Vec<String>>,
+    /// The `repos:` list comes from this system's block, which `lzshade
+    /// repo` doesn't edit.
+    pub(crate) repos_in_os_block: bool,
 }
 
 /// How lzshade finds a game's install folder and Wine prefix. A file uses
@@ -102,6 +101,18 @@ pub struct Hooks {
     pub after_uninstall: Option<String>,
 }
 
+impl Hooks {
+    /// `over`'s hooks laid over these, one by one.
+    fn overlaid(self, over: Hooks) -> Hooks {
+        Hooks {
+            before_update: over.before_update.or(self.before_update),
+            after_update: over.after_update.or(self.after_update),
+            on_launch: over.on_launch.or(self.on_launch),
+            after_uninstall: over.after_uninstall.or(self.after_uninstall),
+        }
+    }
+}
+
 /// One ReShade.ini setting from a game's file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IniSetting {
@@ -127,39 +138,65 @@ impl GameConfig {
         }
     }
 
-    /// Parses a game's file. `id` and `file` are where it came from.
+    /// Parses a game's file for the system lzshade runs on. `id` and `file`
+    /// are where it came from.
     pub fn parse(id: &str, file: &Path, text: &str) -> Result<Self> {
+        Self::parse_for(Os::CURRENT, id, file, text)
+    }
+
+    /// Parses a game's file as it reads on `os`: its settings with that
+    /// system's block laid over them.
+    pub fn parse_for(os: Os, id: &str, file: &Path, text: &str) -> Result<Self> {
         let raw: RawConfig = serde_saphyr::from_str(text)
             .map_err(|err| anyhow::anyhow!("{err}"))
             .with_context(|| format!("reading {}", file.display()))?;
-        raw.into_config(id, file)
+        raw.for_os(os)
+            .and_then(|(raw, repos_in_os_block)| raw.into_config(id, file, os, repos_in_os_block))
             .with_context(|| format!("in {}", file.display()))
     }
 }
 
-/// A game's file as written. Unknown keys are refused, so a misspelt one
-/// isn't silently ignored.
-#[derive(Debug, Deserialize)]
+/// A game's file as written: settings for every system, then optional
+/// `linux:` and `windows:` blocks with the same keys, whose settings win on
+/// that system. Unknown keys are refused, so a misspelt one isn't silently
+/// ignored, in either block.
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
-    name: String,
-    exe: PathBuf,
-    locate: Locate,
-    #[serde(default = "yes")]
-    d3dcompiler: bool,
-    #[serde(default)]
-    skip_packs: Vec<String>,
-    #[serde(default)]
-    repos: Vec<RepoEntry>,
-    #[serde(default)]
-    reshade_ini: BTreeMap<String, BTreeMap<String, Scalar>>,
-    #[serde(default)]
-    hooks: Hooks,
+    name: Option<String>,
+    exe: Option<PathBuf>,
+    locate: Option<Locate>,
+    d3dcompiler: Option<bool>,
+    skip_packs: Option<Vec<String>>,
+    repos: Option<Vec<RepoEntry>>,
+    reshade_ini: Option<BTreeMap<String, BTreeMap<String, Scalar>>>,
+    hooks: Option<Hooks>,
     shell: Option<Vec<String>>,
+    linux: Option<Box<RawConfig>>,
+    windows: Option<Box<RawConfig>>,
 }
 
-fn yes() -> bool {
-    true
+/// `over` laid over `base`: `merge` combines them when both are set,
+/// otherwise whichever is set wins.
+pub(crate) fn overlay<T>(
+    base: Option<T>,
+    over: Option<T>,
+    merge: impl FnOnce(T, T) -> T,
+) -> Option<T> {
+    match (base, over) {
+        (Some(base), Some(over)) => Some(merge(base, over)),
+        (base, over) => over.or(base),
+    }
+}
+
+/// A setting a file has to have, at the top or in this system's block.
+pub(crate) fn required<T>(value: Option<T>, key: &str, os: Os) -> Result<T> {
+    value.with_context(|| {
+        format!(
+            "`{key}` is missing; set it at the top of the file, or in a `{}:` block",
+            os.key()
+        )
+    })
 }
 
 /// A repo in a game's file: `owner/repo` (or a GitHub URL), or that as
@@ -198,23 +235,82 @@ impl Scalar {
 }
 
 impl RawConfig {
-    fn into_config(self, id: &str, file: &Path) -> Result<GameConfig> {
-        if self.name.trim().is_empty() {
+    /// The settings for `os`: its block, if the file has one, laid over the
+    /// rest. Also says whether that block set `repos`.
+    fn for_os(mut self, os: Os) -> Result<(RawConfig, bool)> {
+        let linux = self.linux.take();
+        let windows = self.windows.take();
+        for (key, block) in [("linux", &linux), ("windows", &windows)] {
+            if block
+                .as_ref()
+                .is_some_and(|block| block.linux.is_some() || block.windows.is_some())
+            {
+                bail!("`{key}:` can't hold another `linux:` or `windows:` block");
+            }
+        }
+        let block = match os {
+            Os::Linux => linux,
+            Os::Windows => windows,
+        };
+        Ok(match block {
+            Some(block) => {
+                let repos = block.repos.is_some();
+                (self.overlaid(*block), repos)
+            }
+            None => (self, false),
+        })
+    }
+
+    /// These settings with `over`'s laid on top. A value `over` sets
+    /// replaces this one; `locate`, `hooks` and `reshade_ini` are merged key
+    /// by key instead, so a block only needs what differs.
+    fn overlaid(self, over: RawConfig) -> RawConfig {
+        RawConfig {
+            name: over.name.or(self.name),
+            exe: over.exe.or(self.exe),
+            locate: overlay(self.locate, over.locate, Locate::overlaid),
+            d3dcompiler: over.d3dcompiler.or(self.d3dcompiler),
+            skip_packs: over.skip_packs.or(self.skip_packs),
+            repos: over.repos.or(self.repos),
+            reshade_ini: overlay(self.reshade_ini, over.reshade_ini, |mut base, over| {
+                for (section, keys) in over {
+                    base.entry(section).or_default().extend(keys);
+                }
+                base
+            }),
+            hooks: overlay(self.hooks, over.hooks, Hooks::overlaid),
+            shell: over.shell.or(self.shell),
+            linux: None,
+            windows: None,
+        }
+    }
+
+    fn into_config(
+        self,
+        id: &str,
+        file: &Path,
+        os: Os,
+        repos_in_os_block: bool,
+    ) -> Result<GameConfig> {
+        let name = required(self.name, "name", os)?;
+        let exe = required(self.exe, "exe", os)?;
+        let locate = required(self.locate, "locate", os)?;
+        if name.trim().is_empty() {
             bail!("`name` is empty");
         }
-        let escapes = self.exe.components().any(|component| {
+        let escapes = exe.components().any(|component| {
             matches!(
                 component,
                 Component::ParentDir | Component::RootDir | Component::Prefix(_)
             )
         });
-        if escapes || self.exe.file_name().is_none() {
+        if escapes || exe.file_name().is_none() {
             bail!(
                 "`exe` should be the exe's path inside the game's folder, like game/game.exe, not {}",
-                self.exe.display()
+                exe.display()
             );
         }
-        let locate = self.locate.checked()?;
+        let locate = locate.checked(os)?;
         if self.shell.as_ref().is_some_and(|shell| {
             shell
                 .first()
@@ -224,7 +320,7 @@ impl RawConfig {
         }
 
         let mut repos: Vec<Repo> = Vec::new();
-        for entry in self.repos {
+        for entry in self.repos.unwrap_or_default() {
             let repo = match entry {
                 RepoEntry::Url(url) => Repo::new(&url, None, None)?,
                 RepoEntry::Full { url, name, branch } => {
@@ -242,6 +338,7 @@ impl RawConfig {
 
         let reshade_ini = self
             .reshade_ini
+            .unwrap_or_default()
             .into_iter()
             .flat_map(|(section, keys)| {
                 keys.into_iter().map(move |(key, value)| IniSetting {
@@ -255,22 +352,33 @@ impl RawConfig {
         Ok(GameConfig {
             id: id.to_owned(),
             file: file.to_path_buf(),
-            name: self.name,
-            exe: self.exe,
+            name,
+            exe,
             locate,
-            d3dcompiler: self.d3dcompiler,
-            skip_packs: self.skip_packs,
+            d3dcompiler: self.d3dcompiler.unwrap_or(true),
+            skip_packs: self.skip_packs.unwrap_or_default(),
             repos,
             reshade_ini,
-            hooks: self.hooks,
+            hooks: self.hooks.unwrap_or_default(),
             shell: self.shell,
+            repos_in_os_block,
         })
     }
 }
 
 impl Locate {
+    /// `over` laid over these settings. A way of finding the game in `over`
+    /// replaces this one's rather than adding a second; `prefix` is kept
+    /// unless `over` sets its own.
+    fn overlaid(self, over: Locate) -> Locate {
+        let prefix = over.prefix.clone().or(self.prefix.clone());
+        let has_way = over.steam.is_some() || over.install_dir.is_some() || over.script.is_some();
+        let way = if has_way { over } else { self };
+        Locate { prefix, ..way }
+    }
+
     /// Checks that it uses exactly one way, and expands `~` in its paths.
-    fn checked(self) -> Result<Self> {
+    fn checked(self, os: Os) -> Result<Self> {
         let ways = [
             self.steam.is_some(),
             self.install_dir.is_some(),
@@ -281,7 +389,9 @@ impl Locate {
             0 => bail!("`locate` needs one of `steam`, `install_dir` or `script`"),
             _ => bail!("`locate` takes only one of `steam`, `install_dir` or `script`"),
         }
-        if platform::GAMES_RUN_IN_WINE && self.install_dir.is_some() && self.prefix.is_none() {
+        // On Linux the game runs in a Wine prefix, which a fixed folder
+        // can't find by itself.
+        if os == Os::Linux && self.install_dir.is_some() && self.prefix.is_none() {
             bail!("`locate` has an `install_dir` but no `prefix`");
         }
         Ok(Locate {
@@ -433,6 +543,13 @@ pub fn remove(config: &GameConfig) -> Result<()> {
 /// Replaces the `repos:` list in a game's file, keeping the rest of the
 /// file (comments and all) as it is.
 pub fn set_repos(config: &GameConfig, repos: &[Repo]) -> Result<()> {
+    if config.repos_in_os_block {
+        bail!(
+            "{} sets `repos` in its `{}:` block; edit that list by hand",
+            config.file.display(),
+            Os::CURRENT.key()
+        );
+    }
     let text = fs::read_to_string(&config.file)
         .with_context(|| format!("reading {}", config.file.display()))?;
     let updated = replace_top_level(&text, "repos", &repos_yaml(repos));
@@ -606,11 +723,10 @@ pub fn yaml_str(value: &str) -> String {
 }
 
 /// The help at the end of every game file lzshade writes.
-#[cfg(not(windows))]
 const MORE_SETTINGS: &str = "\
 # More that can go in a game's file (see lzshade's README):
 #
-# d3dcompiler: false    # leave the prefix's d3dcompiler_47.dll alone
+# d3dcompiler: false    # leave the prefix's d3dcompiler_47.dll alone (Linux)
 # skip_packs: [name]    # shader packs this game shouldn't get, though
 #                       # they match it (packs pick their own games)
 #
@@ -618,32 +734,20 @@ const MORE_SETTINGS: &str = "\
 #   GENERAL:
 #     PerformanceMode: 1
 #
-# hooks:                # shell scripts, run in the game folder
+# hooks:                # scripts, run in the game folder
 #   before_update: ...  # before lzshade changes the game's files
 #   after_update: ...   # after it has
 #   on_launch: ...      # each game start, before ReShade loads shaders
 #   after_uninstall: ...
 #
-# shell: [bash, -c]     # what runs the scripts, instead of sh -c
-";
-#[cfg(windows)]
-const MORE_SETTINGS: &str = "\
-# More that can go in a game's file (see lzshade's README):
+# shell: [bash, -c]     # what runs the scripts, instead of sh -c (Linux)
+#                       # or PowerShell (Windows)
 #
-# skip_packs: [name]    # shader packs this game shouldn't get, though
-#                       # they match it (packs pick their own games)
-#
-# reshade_ini:          # ReShade.ini settings, filled in when missing
-#   GENERAL:
-#     PerformanceMode: 1
-#
-# hooks:                # PowerShell scripts, run in the game folder
-#   before_update: ...  # before lzshade changes the game's files
-#   after_update: ...   # after it has
-#   on_launch: ...      # each game start, before ReShade loads shaders
-#   after_uninstall: ...
-#
-# shell: [cmd, /C]      # what runs the scripts, instead of PowerShell
+# linux:                # settings that replace the ones above on Linux;
+#   hooks:              # maps like hooks merge key by key
+#     on_launch: ...
+# windows:              # the same, on Windows
+#   shell: [cmd, /C]
 ";
 
 /// What a Steam game's file says about finding it.
@@ -997,6 +1101,124 @@ mod tests {
         GameConfig::parse("test", Path::new("test.yaml"), text)
     }
 
+    fn parse_on(os: Os, text: &str) -> Result<GameConfig> {
+        GameConfig::parse_for(os, "test", Path::new("test.yaml"), text)
+    }
+
+    const PER_SYSTEM: &str = "\
+name: G
+exe: bin/g.exe
+locate:
+  steam: 1
+repos: [a/shared]
+reshade_ini:
+  GENERAL: {A: 1, B: 2}
+hooks:
+  before_update: echo before
+  on_launch: echo launch
+
+linux:
+  locate:
+    prefix: /pfx
+  reshade_ini:
+    GENERAL: {B: 3}
+    INPUT: {KeyOverlay: '36,0,0,0'}
+  hooks:
+    on_launch: echo linux launch
+
+windows:
+  exe: bin/g-win.exe
+  locate:
+    install_dir: C:/Games/g
+  repos: []
+  shell: [cmd, /C]
+";
+
+    #[test]
+    fn a_systems_block_overrides_only_what_it_sets() {
+        let linux = parse_on(Os::Linux, PER_SYSTEM).unwrap();
+        assert_eq!(linux.exe, Path::new("bin/g.exe"));
+        // The way stays Steam; the block only adds a prefix.
+        assert_eq!(linux.locate.steam, Some(1));
+        assert_eq!(linux.locate.prefix.as_deref(), Some(Path::new("/pfx")));
+        assert_eq!(linux.repos.len(), 1);
+        assert!(!linux.repos_in_os_block);
+        // Maps merge key by key.
+        assert_eq!(linux.hooks.before_update.as_deref(), Some("echo before"));
+        assert_eq!(linux.hooks.on_launch.as_deref(), Some("echo linux launch"));
+        let ini: Vec<(&str, &str, &str)> = linux
+            .reshade_ini
+            .iter()
+            .map(|s| (s.section.as_str(), s.key.as_str(), s.value.as_str()))
+            .collect();
+        assert_eq!(
+            ini,
+            [
+                ("GENERAL", "A", "1"),
+                ("GENERAL", "B", "3"),
+                ("INPUT", "KeyOverlay", "36,0,0,0")
+            ]
+        );
+        assert_eq!(linux.shell, None);
+
+        let windows = parse_on(Os::Windows, PER_SYSTEM).unwrap();
+        assert_eq!(windows.exe, Path::new("bin/g-win.exe"));
+        // A different way replaces Steam rather than adding a second one.
+        assert_eq!(windows.locate.steam, None);
+        assert_eq!(
+            windows.locate.install_dir.as_deref(),
+            Some(Path::new("C:/Games/g"))
+        );
+        assert!(windows.repos.is_empty());
+        assert!(windows.repos_in_os_block);
+        assert_eq!(windows.hooks.on_launch.as_deref(), Some("echo launch"));
+        assert_eq!(
+            windows.shell.as_deref(),
+            Some(&["cmd".to_owned(), "/C".to_owned()][..])
+        );
+    }
+
+    #[test]
+    fn settings_can_live_only_in_a_systems_block() {
+        let text = "linux:\n  name: G\n  exe: g.exe\n  locate: {steam: 1}\n";
+        assert_eq!(parse_on(Os::Linux, text).unwrap().name, "G");
+        let err = format!("{:#}", parse_on(Os::Windows, text).unwrap_err());
+        assert!(err.contains("`name` is missing"), "{err}");
+        assert!(err.contains("`windows:` block"), "{err}");
+    }
+
+    #[test]
+    fn checks_both_systems_blocks_for_typos() {
+        let base = "name: G\nexe: g.exe\nlocate: {steam: 1}\n";
+        for block in ["linux", "windows"] {
+            let err = format!(
+                "{:#}",
+                parse(&format!("{base}{block}:\n  exee: x.exe\n")).unwrap_err()
+            );
+            assert!(err.contains("exee"), "{block}: {err}");
+        }
+        let err = format!(
+            "{:#}",
+            parse(&format!("{base}linux:\n  windows:\n    exe: x.exe\n")).unwrap_err()
+        );
+        assert!(err.contains("can't hold another"), "{err}");
+    }
+
+    #[test]
+    fn repo_commands_leave_a_systems_list_alone() {
+        let config = parse_on(
+            Os::CURRENT,
+            &format!(
+                "name: G\nexe: g.exe\nlocate: {{steam: 1}}\n{}:\n  repos: [a/b]\n",
+                Os::CURRENT.key()
+            ),
+        )
+        .unwrap();
+        assert!(config.repos_in_os_block);
+        let err = format!("{:#}", set_repos(&config, &[]).unwrap_err());
+        assert!(err.contains("block"), "{err}");
+    }
+
     #[test]
     fn checks_ids() {
         for good in ["ffxiv", "relink", "gbf-relink", "game_2", "7days"] {
@@ -1028,6 +1250,15 @@ mod tests {
         assert!(ffxiv.d3dcompiler);
         assert!(ffxiv.locate.script.is_some());
         assert!(ffxiv.repos.is_empty());
+
+        // One file for both systems, each with its own locate script.
+        let text = template("ffxiv").unwrap();
+        let linux = parse_on(Os::Linux, text).unwrap();
+        let windows = parse_on(Os::Windows, text).unwrap();
+        let script = |config: &GameConfig| config.locate.script.clone().unwrap();
+        assert!(script(&linux).contains("launcher.ini"));
+        assert!(script(&windows).contains("launcherConfigV3.json"));
+        assert_eq!(linux.exe, windows.exe);
     }
 
     #[test]
