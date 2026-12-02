@@ -28,7 +28,7 @@ fn main() -> Result<()> {
     };
 
     match cli.command {
-        Command::Game { command } => commands::game::run(command),
+        Command::Game { command } => commands::game::run(command, &overrides),
         Command::Status { json } => commands::status::run(&overrides, json),
         Command::Install {
             force,

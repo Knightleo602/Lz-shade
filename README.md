@@ -35,9 +35,12 @@ there are releases. To build it yourself, see [Build](#build).
 lzshade game add ffxiv
 lzshade install
 
-# Any Steam game running under Proton
-lzshade game add relink --steam "Granblue Fantasy"
-lzshade --game relink install
+# Any Steam game running under Proton (the id is made from its name)
+lzshade game add --steam "Granblue Fantasy"
+lzshade --game granblue-fantasy-relink install
+
+# FFXIV installed somewhere lzshade doesn't look, like a Lutris prefix
+lzshade game add ffxiv --game-path "/path/to/FINAL FANTASY XIV - A Realm Reborn"
 ```
 
 After that, starting the game is enough: the add-on checks for updates each
@@ -63,7 +66,7 @@ Options for any command:
 | Option | Meaning |
 |---|---|
 | `-g, --game <id>` (or `LZSHADE_GAME`) | Which game. Not needed with only one game. Without it, `status` and `update` cover every installed game. |
-| `--game-path <path>` | Use this game folder instead of the one the game's file finds |
+| `--game-path <path>` | Use this game folder instead of the one the game's file finds (with `game add`: where the new game is) |
 | `--prefix <path>` | Use this Wine prefix instead of the one the game's file finds |
 
 ## Games
@@ -72,21 +75,36 @@ Each game has one file, `<id>.yaml`, in lzshade's games folder
 (`~/.config/lzshade/games/` on Linux). The id is the file name and what
 `--game` takes.
 
-| How to add a game | Command |
+`game add` takes an id, a place, or both:
+
+| To add | Command |
 |---|---|
-| FFXIV | `lzshade game add ffxiv` |
-| A Steam game | `lzshade game add <id> --steam <app id or name>` |
-| Anything else | Write the file by hand |
+| FFXIV, found by its own file | `lzshade game add ffxiv` |
+| A Steam game | `lzshade game add [<id>] --steam <app id or name>` |
+| A game in a folder | `lzshade game add [<id>] --game-path <folder> [--prefix <folder>]` |
+| FFXIV in a folder, or on Steam | `lzshade game add ffxiv --game-path <folder>` (or `--steam 39210`) |
 
-FFXIV's file ([`games/ffxiv.yaml`](games/ffxiv.yaml)) finds the game through
-XIVLauncher.Core's `launcher.ini` on Linux (native, Flatpak, or Steam with
-XLM), and through XIVLauncher's config or the usual install folders on
-Windows.
+- **An id** names a ready-made file lzshade ships (`ffxiv`), which knows the
+  game: its exe, its packs, and how to find it. Without a place, that file
+  finds the game itself: FFXIV's ([`games/ffxiv.yaml`](games/ffxiv.yaml))
+  reads XIVLauncher.Core's `launcher.ini` on Linux (native, Flatpak, or Steam
+  with XLM), and XIVLauncher's config or the usual install folders on
+  Windows.
+- **A place** says where the game is. `--steam` finds it through Steam's
+  library files. `--game-path` takes the install folder or the folder holding
+  the exe. On Linux the Wine prefix comes from `--prefix`, or from the folder
+  itself when the game sits inside a prefix's `drive_c` (Lutris, Bottles,
+  Proton).
+- **Both** use the ready-made file with your place: it's written into this
+  system's block (`linux:` or `windows:`), and the rest of the file, the other
+  system's block included, stays as it is.
+- **The id is optional** with a place: without one, it's made from the game's
+  name (`granblue-fantasy-relink`). Give one to pick a shorter name.
 
-`game add --steam` finds the game through Steam's library files and picks the
-exe that imports Direct3D 10, 11 or 12 (`--exe` overrides that). It starts the
-game on the shader packs that suit it (see [Shader packs](#shader-packs)), or
-on ReShade's standard effects
+Without a ready-made file, lzshade picks the exe that imports Direct3D 10, 11
+or 12, skipping launchers, updaters and crash reporters (`--exe` picks
+another; `--name` sets the name). The game starts on the shader packs that
+suit it (see [Shader packs](#shader-packs)), or on ReShade's standard effects
 ([crosire/reshade-shaders](https://github.com/crosire/reshade-shaders)) if
 none do. Proton already prefers a native `dxgi.dll`, so no launch options are
 needed.

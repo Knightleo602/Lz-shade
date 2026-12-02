@@ -22,7 +22,6 @@ use serde::{Deserialize, Serialize};
 use crate::platform::{self, Os};
 use crate::repos::Repo;
 use crate::state::State;
-use crate::steam::SteamGame;
 use crate::{fsutil, paths, pe};
 
 /// Ready-made game files that `lzshade game add <id>` starts from, by id.
@@ -823,16 +822,68 @@ const MORE_SETTINGS: &str = "\
 #   shell: [cmd, /C]
 ";
 
-/// What a Steam game's file says about finding it.
-const STEAM_LOCATE_NOTE: &str = if platform::GAMES_RUN_IN_WINE {
-    "# Steam finds the game's folder, and the Wine prefix is Proton's, which\n\
-     # exists once the game has been started from Steam.\n"
-} else {
-    "# Steam finds the game's folder.\n"
-};
+/// Where a game being added is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Location {
+    /// Installed through Steam, with this app id.
+    Steam(u32),
+    /// In a folder the user named, and on Linux the Wine prefix it runs in.
+    Folder {
+        install_dir: PathBuf,
+        prefix: Option<PathBuf>,
+    },
+}
 
-/// The file for a game added from Steam, getting `packs` and `repos`.
-pub fn steam_file(name: &str, app_id: u32, exe: &Path, packs: &[String], repos: &[Repo]) -> String {
+impl Location {
+    /// The comment and `locate:` settings for it, as lines indented by
+    /// `indent` spaces.
+    fn locate_lines(&self, indent: usize) -> Vec<String> {
+        let pad = " ".repeat(indent);
+        let path = |path: &Path| yaml_str(&path.to_string_lossy());
+        let mut lines = Vec::new();
+        match self {
+            Location::Steam(app_id) => {
+                lines.push(format!(
+                    "{pad}# Found through Steam (`lzshade game add --steam`)."
+                ));
+                if platform::GAMES_RUN_IN_WINE {
+                    lines.push(format!(
+                        "{pad}# The Wine prefix is Proton's, which exists once the game has"
+                    ));
+                    lines.push(format!("{pad}# been started from Steam."));
+                }
+                lines.push(format!("{pad}locate:"));
+                lines.push(format!("{pad}  steam: {app_id}"));
+            }
+            Location::Folder {
+                install_dir,
+                prefix,
+            } => {
+                lines.push(format!(
+                    "{pad}# Where the game is on this system (`lzshade game add --game-path`)."
+                ));
+                lines.push(format!("{pad}locate:"));
+                lines.push(format!("{pad}  install_dir: {}", path(install_dir)));
+                if let Some(prefix) = prefix {
+                    lines.push(format!("{pad}  prefix: {}", path(prefix)));
+                }
+            }
+        }
+        lines
+    }
+}
+
+/// The file for a game lzshade has no ready-made file for, found at
+/// `location`, getting `packs` and `repos`. A Steam game is found through
+/// Steam on every system; a folder only means something on this one, so it
+/// goes in this system's block.
+pub fn new_file(
+    name: &str,
+    exe: &Path,
+    location: &Location,
+    packs: &[String],
+    repos: &[Repo],
+) -> String {
     let exe = exe.to_string_lossy().replace('\\', "/");
     let mut text = format!(
         "# lzshade's settings for {name}.\n\
@@ -845,21 +896,136 @@ pub fn steam_file(name: &str, app_id: u32, exe: &Path, packs: &[String], repos: 
          # The game's exe, relative to its folder. ReShade goes next to it, as\n\
          # dxgi.dll.\n\
          exe: {}\n\
-         \n\
-         {STEAM_LOCATE_NOTE}\
-         locate:\n\
-         \x20 steam: {app_id}\n\
          \n",
         yaml_str(name),
         yaml_str(&exe),
     );
+    if let Location::Steam(_) = location {
+        for line in location.locate_lines(0) {
+            text.push_str(&line);
+            text.push('\n');
+        }
+        text.push('\n');
+    }
     text.push_str(&packs_block(packs));
     text.push('\n');
     text.push_str("# Shader repositories from GitHub; `lzshade repo add` adds to this.\n");
     text.push_str(&repos_yaml(repos));
     text.push('\n');
+    if let Location::Folder { .. } = location {
+        text.push_str(&format!("{}:\n", Os::CURRENT.key()));
+        for line in location.locate_lines(2) {
+            text.push_str(&line);
+            text.push('\n');
+        }
+        text.push('\n');
+    }
     text.push_str(MORE_SETTINGS);
     text
+}
+
+/// A ready-made game file with `os`'s `locate:` set to `location`, so the
+/// game's own settings apply to a copy lzshade can't find by itself. The
+/// other system's block is left as it is. The comments right above the old
+/// `locate:` go with it, since they describe it.
+pub fn with_location(text: &str, os: Os, location: &Location) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let entry = location.locate_lines(2);
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let mut out: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+    match block_range(&lines, os.key()) {
+        None => {
+            while out.last().is_some_and(|line| line.trim().is_empty()) {
+                out.pop();
+            }
+            out.push(String::new());
+            out.push(format!("{}:", os.key()));
+            out.extend(entry);
+        }
+        Some((start, end)) => {
+            let child = (start + 1..end).find(|&at| {
+                indent(lines[at]) == 2 && lines[at].trim_start().starts_with("locate:")
+            });
+            match child {
+                Some(at) => {
+                    let mut child_end = at + 1;
+                    while child_end < end
+                        && (lines[child_end].trim().is_empty() || indent(lines[child_end]) > 2)
+                    {
+                        child_end += 1;
+                    }
+                    while child_end > at + 1 && lines[child_end - 1].trim().is_empty() {
+                        child_end -= 1;
+                    }
+                    let mut from = at;
+                    while from > start + 1
+                        && indent(lines[from - 1]) == 2
+                        && lines[from - 1].trim_start().starts_with('#')
+                    {
+                        from -= 1;
+                    }
+                    out.splice(from..child_end, entry);
+                }
+                None => {
+                    out.splice(start + 1..start + 1, entry);
+                }
+            }
+        }
+    }
+    let mut out = out.join("\n");
+    out.push('\n');
+    out
+}
+
+/// A game id made from its name, like `granblue-fantasy-relink` from
+/// "Granblue Fantasy: Relink", for when none was given. `None` if the name
+/// has nothing to make one from.
+pub fn id_from_name(name: &str) -> Option<String> {
+    let mut id = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            id.push(c.to_ascii_lowercase());
+        } else if !id.is_empty() && !id.ends_with('-') {
+            id.push('-');
+        }
+    }
+    id.truncate(32);
+    let id = id.trim_end_matches('-').to_owned();
+    is_valid_id(&id).then_some(id)
+}
+
+/// The Wine prefix a folder is in: the nearest folder above it holding
+/// `drive_c` and Wine's `system.reg`. Lutris, Bottles and Proton keep games
+/// inside their prefix's `drive_c`, so their folder says which prefix it is.
+pub fn prefix_around(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .find(|ancestor| ancestor.join("drive_c").is_dir() && ancestor.join("system.reg").is_file())
+        .map(Path::to_path_buf)
+}
+
+/// The install folder for a game whose exe is at `exe` (relative to it),
+/// given either that folder or the one holding the exe.
+pub fn install_dir_for(path: &Path, exe: &Path) -> Result<PathBuf> {
+    if path.join(exe).is_file() {
+        return Ok(path.to_path_buf());
+    }
+    let mut dir = path.to_path_buf();
+    if let Some(exe_dir) = exe.parent() {
+        for component in exe_dir.components().rev() {
+            if dir.file_name() != Some(component.as_os_str()) {
+                break;
+            }
+            dir.pop();
+        }
+    }
+    if dir.join(exe).is_file() {
+        return Ok(dir);
+    }
+    bail!(
+        "{} isn't in {}; pass the folder the game is installed in",
+        exe.display(),
+        path.display()
+    )
 }
 
 /// The shader set a game added from Steam starts with: ReShade's standard
@@ -932,7 +1098,13 @@ fn migrate(dir: &Path) -> Result<()> {
                             crate::packs::suggested_from(&loaded.packs, &id, exe_name, Some(app_id))
                         })
                         .unwrap_or_default();
-                    steam_file(&game.name, app_id, &game.exe, &packs, &game.repos)
+                    new_file(
+                        &game.name,
+                        &game.exe,
+                        &Location::Steam(app_id),
+                        &packs,
+                        &game.repos,
+                    )
                 }
             };
             files.push((id, text));
@@ -1103,9 +1275,10 @@ pub fn exe_candidates(install_dir: &Path) -> Vec<ExeCandidate> {
     found
 }
 
-/// Picks the game's exe: the one that imports Direct3D 10–12, if exactly one does.
-pub fn find_exe(game: &SteamGame) -> Result<PathBuf> {
-    let candidates = exe_candidates(&game.install_dir);
+/// Picks the game's exe in its install folder: the one that imports
+/// Direct3D 10–12, if exactly one does.
+pub fn find_exe(install_dir: &Path) -> Result<PathBuf> {
+    let candidates = exe_candidates(install_dir);
     let dxgi: Vec<&ExeCandidate> = candidates
         .iter()
         .filter(|exe| exe.api == GraphicsApi::Dxgi)
@@ -1114,16 +1287,16 @@ pub fn find_exe(game: &SteamGame) -> Result<PathBuf> {
         [exe] => Ok(exe.path.clone()),
         [] if candidates.is_empty() => bail!(
             "found no .exe in {}; pass --exe with the game's exe",
-            game.install_dir.display()
+            install_dir.display()
         ),
         [] => bail!(
             "none of the exes in {} use Direct3D 10–12 directly:\n{}\npass --exe with the game's exe",
-            game.install_dir.display(),
+            install_dir.display(),
             list(&candidates)
         ),
         _ => bail!(
             "more than one exe in {} could be the game:\n{}\npass --exe with the right one",
-            game.install_dir.display(),
+            install_dir.display(),
             list(&candidates)
         ),
     }
@@ -1140,11 +1313,11 @@ fn list(candidates: &[ExeCandidate]) -> String {
 /// Checks an exe given with `--exe`: that it's there, inside the install
 /// folder, and not a graphics API lzshade can't install ReShade for.
 /// Returns the path relative to the install folder and its API.
-pub fn check_exe(game: &SteamGame, exe: &Path) -> Result<(PathBuf, GraphicsApi)> {
+pub fn check_exe(install_dir: &Path, exe: &Path) -> Result<(PathBuf, GraphicsApi)> {
     let full = if exe.is_absolute() {
         exe.to_path_buf()
     } else {
-        game.install_dir.join(exe)
+        install_dir.join(exe)
     };
     if !full.is_file() {
         bail!("{} doesn't exist", full.display());
@@ -1153,14 +1326,14 @@ pub fn check_exe(game: &SteamGame, exe: &Path) -> Result<(PathBuf, GraphicsApi)>
         .canonicalize()
         .ok()
         .and_then(|full| {
-            let base = game.install_dir.canonicalize().ok()?;
+            let base = install_dir.canonicalize().ok()?;
             full.strip_prefix(base).ok().map(Path::to_path_buf)
         })
         .with_context(|| {
             format!(
                 "{} isn't inside the game's folder, {}",
                 full.display(),
-                game.install_dir.display()
+                install_dir.display()
             )
         })?;
     let imports = pe::imports(&full)
@@ -1544,11 +1717,120 @@ hooks:
     }
 
     #[test]
+    fn makes_ids_from_names() {
+        assert_eq!(
+            id_from_name("Granblue Fantasy: Relink").as_deref(),
+            Some("granblue-fantasy-relink")
+        );
+        assert_eq!(
+            id_from_name("FINAL FANTASY XIV - A Realm Reborn").as_deref(),
+            Some("final-fantasy-xiv-a-realm-reborn")
+        );
+        assert_eq!(
+            id_from_name("  Nier:Automata™ ").as_deref(),
+            Some("nier-automata")
+        );
+        // Cut to 32 characters, without a dash at the end.
+        assert_eq!(
+            id_from_name("The Elder Scrolls V: Skyrim Special Edition").as_deref(),
+            Some("the-elder-scrolls-v-skyrim-speci")
+        );
+        assert_eq!(id_from_name("★★★"), None);
+    }
+
+    #[test]
+    fn puts_a_place_into_one_systems_block() {
+        let folder = Location::Folder {
+            install_dir: "/games/FINAL FANTASY XIV".into(),
+            prefix: Some("/games/pfx".into()),
+        };
+        let ffxiv = template("ffxiv").unwrap();
+        let text = with_location(ffxiv, Os::Linux, &folder);
+        let linux = parse_on(Os::Linux, &text).unwrap();
+        assert_eq!(
+            linux.locate.install_dir.as_deref(),
+            Some(Path::new("/games/FINAL FANTASY XIV"))
+        );
+        assert_eq!(
+            linux.locate.prefix.as_deref(),
+            Some(Path::new("/games/pfx"))
+        );
+        assert_eq!(linux.locate.script, None);
+        assert_eq!(linux.packs, ["gposingway"]);
+        // The old locate's comment went with it; Windows keeps its script.
+        assert!(!text.contains("XIVLauncher.Core keeps"), "{text}");
+        let windows = parse_on(Os::Windows, &text).unwrap();
+        assert!(
+            windows
+                .locate
+                .script
+                .unwrap()
+                .contains("launcherConfigV3.json")
+        );
+
+        let steam = with_location(ffxiv, Os::Windows, &Location::Steam(39210));
+        assert_eq!(
+            parse_on(Os::Windows, &steam).unwrap().locate.steam,
+            Some(39210)
+        );
+        assert!(parse_on(Os::Linux, &steam).unwrap().locate.script.is_some());
+
+        // A file without the system's block, or with one but no locate.
+        let plain = "name: G\nexe: g.exe\nlocate: {steam: 1}\n";
+        let added = with_location(plain, Os::Linux, &folder);
+        assert!(added.ends_with("\nlinux:\n  # Where the game is on this system (`lzshade game add --game-path`).\n  locate:\n    install_dir: \"/games/FINAL FANTASY XIV\"\n    prefix: \"/games/pfx\"\n"), "{added}");
+        let blocked = format!("{plain}linux:\n  shell: [bash, -c]\n");
+        let added = parse_on(Os::Linux, &with_location(&blocked, Os::Linux, &folder)).unwrap();
+        assert_eq!(added.locate.steam, None);
+        assert_eq!(added.shell.unwrap(), ["bash", "-c"]);
+    }
+
+    #[test]
+    fn a_folders_file_says_where_on_this_system_only() {
+        let folder = Location::Folder {
+            install_dir: "/games/g".into(),
+            prefix: Some("/games/pfx".into()),
+        };
+        let text = new_file("G", Path::new("bin/g.exe"), &folder, &[], &[]);
+        let here = parse_on(Os::CURRENT, &text).unwrap();
+        assert_eq!(
+            here.locate.install_dir.as_deref(),
+            Some(Path::new("/games/g"))
+        );
+        let elsewhere = match Os::CURRENT {
+            Os::Linux => Os::Windows,
+            Os::Windows => Os::Linux,
+        };
+        let err = format!("{:#}", parse_on(elsewhere, &text).unwrap_err());
+        assert!(err.contains("`locate` is missing"), "{err}");
+    }
+
+    #[test]
+    fn finds_the_prefix_and_install_folder_around_a_game() {
+        let root = std::env::temp_dir().join(format!("lzshade-test-place-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let prefix = root.join("pfx");
+        let game = prefix.join("drive_c/Games/Some Game");
+        fs::create_dir_all(game.join("game")).unwrap();
+        fs::write(prefix.join("system.reg"), "").unwrap();
+        fs::write(game.join("game/g.exe"), "").unwrap();
+
+        assert_eq!(prefix_around(&game.join("game")), Some(prefix.clone()));
+        assert_eq!(prefix_around(&root), None);
+
+        let exe = Path::new("game/g.exe");
+        assert_eq!(install_dir_for(&game, exe).unwrap(), game);
+        assert_eq!(install_dir_for(&game.join("game"), exe).unwrap(), game);
+        assert!(install_dir_for(&root, exe).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn steam_files_read_back() {
-        let text = steam_file(
+        let text = new_file(
             "Granblue Fantasy: Relink",
-            881020,
             Path::new("granblue_fantasy_relink.exe"),
+            &Location::Steam(881020),
             &["some-pack".to_owned()],
             &standard_repos(),
         );
