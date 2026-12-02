@@ -13,19 +13,18 @@
 //! repo's latest commit on its default branch, or on a chosen branch.
 
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::report::Reporter;
-use crate::{archive, download, fsutil, ini, paths};
+use crate::reshade::SearchPaths;
+use crate::{archive, download, fsutil, paths};
 
 /// The folder in the game folder holding every repo's files.
 pub const DIR: &str = "lzshade-shaders";
 
-const INI_NAME: &str = "ReShade.ini";
 const EFFECT_PATH: &str = r".\lzshade-shaders\Shaders\**";
 const TEXTURE_PATH: &str = r".\lzshade-shaders\Textures\**";
 
@@ -318,52 +317,11 @@ fn shallowest_dir(entries: &[PathBuf], name: &str) -> Option<PathBuf> {
         .min_by_key(|dir| dir.components().count())
 }
 
-/// Whether ReShade.ini's search paths include the repos' folders.
-pub fn has_search_paths(game_dir: &Path) -> Result<bool> {
-    let ini = read_ini(game_dir)?;
-    Ok(
-        includes(ini::get(&ini, "GENERAL", "EffectSearchPaths"), EFFECT_PATH)
-            && includes(
-                ini::get(&ini, "GENERAL", "TextureSearchPaths"),
-                TEXTURE_PATH,
-            ),
-    )
-}
-
-/// Adds the repos' folders to ReShade.ini's search paths, keeping the rest.
-pub fn add_search_paths(game_dir: &Path) -> Result<()> {
-    let mut ini = read_ini(game_dir)?;
-    for (key, path) in [
-        ("EffectSearchPaths", EFFECT_PATH),
-        ("TextureSearchPaths", TEXTURE_PATH),
-    ] {
-        let current = ini::get(&ini, "GENERAL", key);
-        if includes(current, path) {
-            continue;
-        }
-        let value = match current.map(str::trim).filter(|v| !v.is_empty()) {
-            Some(current) => format!("{current},{path}"),
-            None => path.to_owned(),
-        };
-        ini = ini::set(&ini, "GENERAL", key, Some(&value));
-    }
-    fsutil::write_atomic(&game_dir.join(INI_NAME), ini.as_bytes())
-}
-
-/// Whether a comma-separated ReShade path list includes `path`.
-fn includes(list: Option<&str>, path: &str) -> bool {
-    list.is_some_and(|list| {
-        list.split(',')
-            .any(|entry| entry.trim().eq_ignore_ascii_case(path))
-    })
-}
-
-fn read_ini(game_dir: &Path) -> Result<String> {
-    let path = game_dir.join(INI_NAME);
-    match fs::read_to_string(&path) {
-        Ok(text) => Ok(text),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
+/// The search paths ReShade needs for the repos' folders.
+pub fn search_paths() -> SearchPaths {
+    SearchPaths {
+        effects: vec![EFFECT_PATH.to_owned()],
+        textures: vec![TEXTURE_PATH.to_owned()],
     }
 }
 
@@ -417,19 +375,6 @@ mod tests {
             Some(PathBuf::from("SweetFX-abc/textures"))
         );
         assert_eq!(shallowest_dir(&entries, "presets"), None);
-    }
-
-    #[test]
-    fn adds_search_paths_once() {
-        assert!(includes(
-            Some(r".\a\**, .\lzshade-shaders\Shaders\**"),
-            EFFECT_PATH
-        ));
-        assert!(!includes(
-            Some(r".\reshade-shaders\Shaders\**"),
-            EFFECT_PATH
-        ));
-        assert!(!includes(None, EFFECT_PATH));
     }
 
     #[test]

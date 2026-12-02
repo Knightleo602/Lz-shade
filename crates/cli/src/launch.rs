@@ -30,10 +30,9 @@ use crate::commands::install::print_plan;
 const CONTROL: &str = "@lzshade:";
 
 pub fn run(overrides: &Overrides, report_to: Option<SocketAddr>) -> Result<()> {
-    let install = game::detect(overrides)?;
     match report_to {
-        Some(address) => report_on_launch(address, &install),
-        None => update_on_launch(&install),
+        Some(address) => report_on_launch(address, overrides),
+        None => update_on_launch(overrides),
     }
 }
 
@@ -50,7 +49,7 @@ pub fn run(overrides: &Overrides, report_to: Option<SocketAddr>) -> Result<()> {
 /// child: lzshade doesn't need the overlay, and the loader's complaint about
 /// the 32-bit copy would otherwise end up in ReShade.log.
 #[cfg(unix)]
-fn report_on_launch(address: SocketAddr, install: &GameInstall) -> Result<()> {
+fn report_on_launch(address: SocketAddr, overrides: &Overrides) -> Result<()> {
     use std::net::TcpStream;
     use std::os::fd::OwnedFd;
     use std::process::{Command, Stdio};
@@ -58,9 +57,18 @@ fn report_on_launch(address: SocketAddr, install: &GameInstall) -> Result<()> {
 
     use anyhow::Context;
 
-    let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_secs(5)) else {
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_secs(5)) else {
         // The add-on stopped waiting; update anyway, unheard.
-        return update_on_launch(install);
+        return update_on_launch(overrides);
+    };
+    // Connected first, so that even failing to work out the game is the
+    // add-on's to show, rather than leaving it waiting.
+    let install = match game::detect(overrides) {
+        Ok(install) => install,
+        Err(err) => {
+            let _ = writeln!(stream, "Update failed: {err:#}");
+            std::process::exit(1);
+        }
     };
     let exe = std::env::current_exe().context("finding the lzshade binary")?;
     let mut command = Command::new(exe);
@@ -86,28 +94,31 @@ fn report_on_launch(address: SocketAddr, install: &GameInstall) -> Result<()> {
 
 /// The add-on only asks for a connection when it runs lzshade under Wine.
 #[cfg(not(unix))]
-fn report_on_launch(_address: SocketAddr, _install: &GameInstall) -> Result<()> {
+fn report_on_launch(_address: SocketAddr, _overrides: &Overrides) -> Result<()> {
     anyhow::bail!("--report-to is only for a Linux lzshade run from the game under Wine")
 }
 
 /// The update itself, printing for the add-on.
-fn update_on_launch(install: &GameInstall) -> Result<()> {
+fn update_on_launch(overrides: &Overrides) -> Result<()> {
     // The add-on waits for stdout to close; a background download mustn't
     // hold on to it.
     platform::keep_stdio_private();
-    // Wine passes paths through its dosdevices links; resolve them so
-    // they match what install recorded.
-    let resolve = |path: &std::path::Path| path.canonicalize().unwrap_or(path.to_path_buf());
-    let install = GameInstall {
-        game_dir: if platform::GAMES_RUN_IN_WINE {
-            resolve(&install.game_dir)
-        } else {
-            install.game_dir.clone()
-        },
-        prefix: install.prefix.as_deref().map(resolve),
-        ..install.clone()
-    };
-    match update(&install) {
+    let result = game::detect(overrides).and_then(|install| {
+        // Wine passes paths through its dosdevices links; resolve them so
+        // they match what install recorded.
+        let resolve = |path: &std::path::Path| path.canonicalize().unwrap_or(path.to_path_buf());
+        let install = GameInstall {
+            game_dir: if platform::GAMES_RUN_IN_WINE {
+                resolve(&install.game_dir)
+            } else {
+                install.game_dir.clone()
+            },
+            prefix: install.prefix.as_deref().map(resolve),
+            ..install
+        };
+        update(&install)
+    });
+    match result {
         Ok(line) => {
             say(&line);
             Ok(())
@@ -281,6 +292,16 @@ impl Reporter for LaunchReporter {
 
     fn progress_done(&self) {
         self.last.set(None);
+    }
+
+    fn output(&self, line: &str) {
+        // A hook's line that looks like one of lzshade's control lines
+        // mustn't be taken for one.
+        if line.starts_with(CONTROL) {
+            say(&format!(" {line}"));
+        } else {
+            say(line);
+        }
     }
 }
 

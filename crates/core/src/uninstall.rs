@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 
+use crate::backups::{self, Backup};
 use crate::d3dcompiler::{self, Removal};
 use crate::game::GameInstall;
 use crate::hooks::{self, Hook};
@@ -105,7 +106,7 @@ pub fn plan(install: &GameInstall, options: &Options) -> Result<Plan> {
         .collect();
     let mut purge_dirs = Vec::new();
     if options.purge {
-        purge_dirs.push(game_dir.join(fsutil::BACKUP_DIR));
+        purge_dirs.push(game_dir.join(backups::DIR));
         // Downloads, the add-on's copy of lzshade and the other games'
         // records live here, so it only goes with the last game.
         if other_games.is_empty() {
@@ -160,7 +161,9 @@ pub fn run(
                 .iter()
                 .filter_map(|path| path.file_name()?.to_str())
                 .collect();
-            moved_to = fsutil::move_aside(&game_dir, &names)?;
+            let mut backup = Backup::new(&game_dir, "uninstall");
+            backup.take_whole(&names)?;
+            moved_to = backup.finish()?;
         }
     }
 

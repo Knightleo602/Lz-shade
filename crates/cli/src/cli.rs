@@ -96,6 +96,17 @@ pub enum Command {
         #[command(subcommand)]
         command: RepoCommand,
     },
+    /// List, restore or clear the backups of what lzshade replaced
+    ///
+    /// Each install, update or uninstall that replaces something keeps a
+    /// backup in the game folder's .lzshade-backup folder (the newest three):
+    /// ReShade's dxgi.dll, presets and other files you may have edited, and
+    /// files you added to a pack's folders. Restoring one backs up what it
+    /// replaces first, so restoring again puts that back.
+    Backup {
+        #[command(subcommand)]
+        command: BackupCommand,
+    },
     /// Take out what lzshade installed and put Wine's d3dcompiler_47 back
     ///
     /// ReShade's files are moved to the game folder's .lzshade-backup folder.
@@ -140,6 +151,23 @@ pub enum GameCommand {
     },
     /// List the games, their files, and what lzshade has installed into each
     List,
+}
+
+#[derive(Subcommand)]
+pub enum BackupCommand {
+    /// List the game's backups, newest first
+    List,
+    /// Put a backup back into the game folder (default: the newest)
+    Restore {
+        /// The name `lzshade backup list` shows
+        name: Option<String>,
+    },
+    /// Delete all of the game's backups
+    Clear {
+        /// Don't ask before deleting
+        #[arg(long, short)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]

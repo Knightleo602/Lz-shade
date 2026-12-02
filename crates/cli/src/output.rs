@@ -62,6 +62,10 @@ impl Reporter for TermReporter {
             eprintln!();
         }
     }
+
+    fn output(&self, line: &str) {
+        println!("{line}");
+    }
 }
 
 /// One `label  value` line of a report.

@@ -58,6 +58,10 @@ pub fn extract(
     let mut written = 0;
 
     for index in 0..archive.len() {
+        if reporter.cancelled() {
+            reporter.progress_done();
+            bail!("cancelled");
+        }
         let mut entry = archive
             .by_index(index)
             .with_context(|| format!("reading entry {index} of {}", zip_path.display()))?;

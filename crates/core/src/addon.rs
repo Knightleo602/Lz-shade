@@ -20,6 +20,9 @@ use crate::install::Action;
 use crate::{fsutil, ini, paths, platform};
 
 pub const FILE_NAME: &str = "lzshade.addon64";
+/// The oldest ReShade that loads the add-on: it's built against ReShade
+/// 6.8's add-on API (version 20), and older ReShades refuse newer add-ons.
+pub const MIN_RESHADE: &str = "6.8.0";
 pub const SECTION: &str = "LZSHADE";
 /// `1` or `0`: whether the add-on runs an update as the game starts.
 pub const AUTO_UPDATE_KEY: &str = "AutoUpdate";
@@ -92,6 +95,12 @@ pub fn install(game_dir: &Path) -> Result<()> {
         ini = ini::set(&ini, SECTION, AUTO_UPDATE_KEY, Some("1"));
     }
     write_ini(game_dir, &ini)
+}
+
+/// Whether updates at game start would need the add-on to load: lzshade
+/// was built with it, and they aren't turned off (they're on by default).
+pub fn updates_at_game_start(game_dir: &Path) -> bool {
+    EMBEDDED.is_some() && auto_update(game_dir).ok().flatten() != Some(false)
 }
 
 /// Whether updates run as the game starts, or `None` without the setting.
@@ -171,6 +180,20 @@ fn write_ini(game_dir: &Path, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(lzshade_addon_version)]
+    fn the_add_on_carries_lzshades_version() {
+        let addon = EMBEDDED.unwrap();
+        assert_eq!(
+            crate::pe::version_string(addon, "ProductVersion").as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(
+            crate::pe::version_string(addon, "ProductName").as_deref(),
+            Some("lzshade")
+        );
+    }
 
     #[test]
     fn reads_reshade_booleans() {

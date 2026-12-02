@@ -86,8 +86,23 @@ pub fn print_plan(plan: &Plan) {
     for repo in &plan.repos {
         row(&repo.repo.name, &describe_repo(repo));
     }
-    if plan.repo_search_paths {
-        row("search paths", "will add lzshade-shaders to ReShade.ini");
+    for note in &plan.notes {
+        row("note", note);
+    }
+    for error in &plan.pack_errors {
+        row(
+            "pack file",
+            &format!("couldn't be read, so it's left out: {error}"),
+        );
+    }
+    if !plan.search_paths.is_empty() {
+        row(
+            "search paths",
+            &format!(
+                "will add {} to ReShade.ini",
+                plan.search_paths.all().join(", ")
+            ),
+        );
     }
 }
 
@@ -205,7 +220,10 @@ fn print_summary(plan: &Plan, summary: &Summary, install: &GameInstall) {
         row("repos", &summary.repos_installed.join(", "));
     }
     if let Some(backup) = &summary.backup {
-        row("old files", &format!("moved to {}", backup.display()));
+        row(
+            "backup",
+            &format!("what it replaced is in {}", backup.display()),
+        );
     }
     row(
         "auto-update",

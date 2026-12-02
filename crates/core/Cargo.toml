@@ -1,6 +1,9 @@
 [package]
 name = "lzshade-core"
+description = "Installs and updates ReShade and its shaders for Windows games under Wine, Proton or Windows"
 version.workspace = true
+license.workspace = true
+repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish = false

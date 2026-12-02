@@ -18,4 +18,13 @@ pub trait Reporter {
 
     /// The current step's progress is finished.
     fn progress_done(&self) {}
+
+    /// A line a game's hook printed, to stdout or stderr.
+    fn output(&self, _line: &str) {}
+
+    /// Whether to stop. Downloads and unpacking check this between chunks
+    /// and stop with an error, before anything in the game folder changes.
+    fn cancelled(&self) -> bool {
+        false
+    }
 }

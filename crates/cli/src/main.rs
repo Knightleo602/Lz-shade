@@ -46,6 +46,7 @@ fn main() -> Result<()> {
         Command::Update { check, .. } => commands::update::run(&overrides, check),
         Command::AutoUpdate { state } => commands::auto_update::run(&overrides, state),
         Command::Repo { command } => commands::repo::run(&overrides, command),
+        Command::Backup { command } => commands::backup::run(&overrides, command),
         Command::Uninstall { purge, yes } => commands::uninstall::run(&overrides, purge, yes),
     }
 }

@@ -5,6 +5,7 @@
 
 pub mod addon;
 pub mod archive;
+pub mod backups;
 pub mod d3dcompiler;
 pub mod download;
 pub mod fsutil;
