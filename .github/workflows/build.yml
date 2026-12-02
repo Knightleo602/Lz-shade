@@ -39,6 +39,19 @@ jobs:
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
 
+      # Test stand-ins (the mocked downloads, the fake ReShade) must never
+      # reach a release. Their markers are only in test code.
+      - name: Check no test code is bundled
+        env:
+          BINARY: target/${{ matrix.target }}/release/${{ matrix.binary }}
+        run: |
+          for marker in LZSHADE_TEST_ fake_reshade gposingway-test.zip; do
+            if grep -a -q -F -- "$marker" "$BINARY"; then
+              echo "::error::$BINARY contains test code ($marker)"
+              exit 1
+            fi
+          done
+
       - name: Package
         env:
           TARGET: ${{ matrix.target }}
