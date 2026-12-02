@@ -166,7 +166,7 @@ keys as the top of the file, and on that system its values win:
 | Key | How a block's value combines with the top-level one |
 |---|---|
 | `hooks`, `reshade_ini` | Merged key by key: the block replaces only the hooks or settings it names |
-| `locate` | Merged key by key, except that a way of finding the game (`steam`, `install_dir`, `script`) replaces the top-level way rather than adding a second |
+| `locate` | A block that sets a way of finding the game (`steam`, `install_dir`, `script`) replaces the whole `locate`, its `prefix` included; a block that sets only `prefix` changes just that |
 | Everything else (`name`, `exe`, `packs`, `repos`, `shell`, ...) | Replaced whole; lists are not combined |
 
 ```yaml
@@ -307,8 +307,9 @@ release and prints:
 | `url=<zip url>` | Where to download it; must be `https://` |
 | `remove=<path>` | A file in the zip to leave out, such as a retired shader (repeatable) |
 
-It runs on every check, in the game folder, with the same environment as
-hooks and the pack's own shell. A script still running after 60 seconds is
+It runs on every check, in the game folder, with the pack's own shell and
+the same game variables as hooks (`LZSHADE_GAME`, `LZSHADE_GAME_NAME`,
+`LZSHADE_GAME_DIR`, `LZSHADE_PREFIX`). A script still running after 60 seconds is
 stopped.
 
 lzshade does the rest. It downloads each version once into its cache, swaps
@@ -352,7 +353,7 @@ native `d3dcompiler_47.dll` when Wine has put its own copy back. Nothing is
 downloaded when everything is current.
 
 - `update --check` changes nothing and works while the game is running.
-  A real update waits until the game is closed.
+  A real update refuses to run while the game is running.
 - `update --download-only` fetches updates without installing them.
 - `install` and `update` wait for a background download to finish first.
 
@@ -430,8 +431,10 @@ didn't install, and screenshots.
 
 `lzshade uninstall --purge` deletes those files instead, along with every
 backup and ReShade's compiled-shader cache in the prefix. Once no other game
-has an install, it also deletes lzshade's downloads and state. It lists
-everything and asks first; `--yes` skips the question.
+has an install, it also deletes lzshade's downloads and state, keeping any
+`bin`, `cache` or `backups` folder in the data folder that holds files
+lzshade didn't make. It lists everything and asks first; `--yes` skips the
+question.
 
 ## Where files live
 
@@ -454,7 +457,7 @@ the first time, and left in place for an older lzshade copy the add-on may
 still run.
 
 Game files from before games listed their packs are given a `packs:` list
-the first time they're read, naming the packs they were getting: each pack
+once, the first time they're read after upgrading, naming the packs they were getting: each pack
 that suits the game, less any in `skip_packs`, which goes. An old
 `gposingway: true` becomes `packs: [gposingway]`, and `false` becomes
 `packs: []`.
@@ -590,7 +593,8 @@ PowerShell's `Invoke-WebRequest`) replaced by a stand-in.
 `addon/tests/run.sh` builds a stand-in ReShade and game, installs lzshade
 into a throwaway game folder and prefix, and checks that an update goes in
 before ReShade loads shaders and that a failed update lets the game go. It
-needs Wine and mingw-w64 (`WINE=` picks the wine binary), but no network:
+needs Wine, mingw-w64 and Python 3 (`WINE=` picks the wine binary), but no
+network:
 ReShade comes from a stand-in in lzshade's cache.
 
 CI runs each check as its own job, so the run's graph shows which one failed:
