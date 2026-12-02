@@ -25,9 +25,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::backups::{self, Backup};
 use crate::game::GameInstall;
 use crate::games::{GameConfig, is_valid_id};
 use crate::report::Reporter;
+use crate::reshade::SearchPaths;
 use crate::{archive, download, fsutil, hooks, paths, platform};
 
 /// Packs lzshade ships, by name. Their scripts are shell on Linux and
@@ -54,6 +56,12 @@ pub struct Pack {
     pub folders: Vec<String>,
     /// Files in the zip that only go in when the game folder has none.
     pub if_missing: Vec<String>,
+    /// The folders that hold the user's own edits (like presets), kept
+    /// whole in a backup when replaced. From the others only files the new
+    /// release doesn't have are kept.
+    pub backup: Vec<String>,
+    /// Where ReShade should look for the pack's effects and textures.
+    pub search_paths: SearchPaths,
     /// The program and arguments the check script runs with.
     pub shell: Vec<String>,
     pub origin: Origin,
@@ -121,6 +129,9 @@ struct RawPack {
     folders: Vec<String>,
     #[serde(default)]
     if_missing: Vec<String>,
+    backup: Option<Vec<String>>,
+    #[serde(default)]
+    search_paths: SearchPaths,
     shell: Option<Vec<String>>,
 }
 
@@ -163,6 +174,11 @@ impl RawPack {
                 bail!("file {file:?} should be a path inside the zip");
             }
         }
+        // Without a list, every folder is kept whole, the safe choice.
+        let backup = self.backup.unwrap_or_else(|| self.folders.clone());
+        if let Some(folder) = backup.iter().find(|folder| !self.folders.contains(folder)) {
+            bail!("`backup` lists {folder:?}, which isn't one of its `folders`");
+        }
         let shell = match self.shell {
             Some(shell)
                 if shell
@@ -183,19 +199,38 @@ impl RawPack {
             check: self.check,
             folders: self.folders,
             if_missing: self.if_missing,
+            backup,
+            search_paths: self.search_paths,
             shell,
             origin,
         })
     }
 }
 
+/// The packs lzshade has, and the pack files it couldn't read.
+#[derive(Debug, Clone, Default)]
+pub struct Loaded {
+    pub packs: Vec<Pack>,
+    /// One message per unreadable file, naming it.
+    pub broken: Vec<String>,
+}
+
 /// Every pack: the built-in ones, with the user's files added and
 /// replacing built-in ones of the same name. A user's file that can't be
-/// read is an error, since lzshade can't tell which games it was for.
-pub fn all() -> Result<Vec<Pack>> {
+/// read only goes into [`Loaded::broken`]: lzshade can't tell which games it
+/// was for, so it doesn't stop any of them. If it has a built-in pack's
+/// name, that pack is left out too, rather than quietly standing in for the
+/// user's version.
+pub fn all() -> Result<Loaded> {
+    load(&paths::packs_dir()?)
+}
+
+/// [`all`], with the user's pack files in `dir`.
+fn load(dir: &Path) -> Result<Loaded> {
     let mut packs = bundled();
-    let dir = paths::packs_dir()?;
-    let entries = match fs::read_dir(&dir) {
+    let mut broken = Vec::new();
+    let mut broken_names = Vec::new();
+    let entries = match fs::read_dir(dir) {
         Ok(entries) => entries.flatten().collect::<Vec<_>>(),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(err) => return Err(err).with_context(|| format!("reading {}", dir.display())),
@@ -212,11 +247,22 @@ pub fn all() -> Result<Vec<Pack>> {
         if !is_yaml || !path.is_file() {
             continue;
         }
-        let text =
-            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        packs.push(Pack::parse(name, Origin::File(path.clone()), &text)?);
+        let parsed = fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))
+            .and_then(|text| Pack::parse(name, Origin::File(path.clone()), &text));
+        match parsed {
+            Ok(pack) => packs.push(pack),
+            Err(err) => {
+                broken.push(format!("{err:#}"));
+                broken_names.push(name.to_owned());
+            }
+        }
     }
-    Ok(by_name(packs))
+    packs.retain(|pack| !broken_names.contains(&pack.name));
+    Ok(Loaded {
+        packs: by_name(packs),
+        broken,
+    })
 }
 
 /// The packs built into lzshade.
@@ -240,8 +286,12 @@ fn by_name(packs: Vec<Pack>) -> Vec<Pack> {
 
 /// The packs `game` gets: every pack matching it, less the ones its file
 /// skips.
-pub fn for_game(game: &GameConfig) -> Result<Vec<Pack>> {
-    Ok(matching(all()?, game))
+pub fn for_game(game: &GameConfig) -> Result<Loaded> {
+    let loaded = all()?;
+    Ok(Loaded {
+        packs: matching(loaded.packs, game),
+        broken: loaded.broken,
+    })
 }
 
 fn matching(packs: Vec<Pack>, game: &GameConfig) -> Vec<Pack> {
@@ -380,6 +430,35 @@ pub fn extract(
     Ok(written.saturating_sub(removed))
 }
 
+/// Puts the pack's folders from `staging` into the game folder. The ones
+/// in its `backup` list go into `backup` whole first. From the others only
+/// files the new release doesn't have (the user's own, or ones the pack has
+/// retired) go into `backup`; the rest is left in `staging`, to be deleted
+/// with it, since the release has it all.
+pub fn swap_in(pack: &Pack, staging: &Path, game_dir: &Path, backup: &mut Backup) -> Result<()> {
+    for folder in &pack.folders {
+        let old = game_dir.join(folder);
+        let new = staging.join(folder);
+        let is_folder = old.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+        if pack.backup.contains(folder) || (!is_folder && old.symlink_metadata().is_ok()) {
+            backup.take_whole(&[folder])?;
+        } else if is_folder {
+            for file in backups::files_under(&old) {
+                if new.join(&file).symlink_metadata().is_err() {
+                    backup.take_file(&Path::new(folder).join(&file))?;
+                }
+            }
+            fs::rename(&old, staging.join(format!("replaced-{folder}")))
+                .with_context(|| format!("moving the old {folder} out of the way"))?;
+        }
+        if new.symlink_metadata().is_ok() {
+            fs::rename(&new, &old)
+                .with_context(|| format!("moving the new {folder} into {}", game_dir.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether all the pack's folders are in the game folder.
 pub fn folders_present(pack: &Pack, game_dir: &Path) -> bool {
     pack.folders
@@ -451,6 +530,34 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "runs the built-in packs' check scripts, which need the network"]
+    fn built_in_check_scripts_find_a_release() {
+        for pack in bundled() {
+            let (program, args) = pack.shell.split_first().unwrap();
+            let output = std::process::Command::new(program)
+                .args(args)
+                .arg(&pack.check)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{}: {}",
+                pack.name,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let release = parse_release(&stdout)
+                .unwrap_or_else(|err| panic!("{}: {err:#}\n{stdout}", pack.name));
+            assert!(
+                release.url.ends_with(".zip"),
+                "{}: {}",
+                pack.name,
+                release.url
+            );
+        }
+    }
+
+    #[test]
     fn bundled_gposingway_reads() {
         let gposingway = &bundled()[0];
         assert_eq!(gposingway.name, "gposingway");
@@ -488,6 +595,97 @@ mod tests {
             ..ffxiv
         };
         assert!(matching(packs, &ffxiv).is_empty());
+    }
+
+    #[test]
+    fn backs_up_only_what_cant_be_downloaded_again() {
+        let dir = std::env::temp_dir().join(format!("lzshade-test-swap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let game_dir = dir.join("game");
+        let staging = dir.join("game").join(fsutil::STAGING_DIR);
+        for (path, text) in [
+            ("reshade-shaders/Shaders/Bloom.fx", "old bloom"),
+            ("reshade-shaders/Shaders/Mine.fx", "my own shader"),
+            ("reshade-presets/Look.ini", "my edits"),
+        ] {
+            fs::create_dir_all(game_dir.join(path).parent().unwrap()).unwrap();
+            fs::write(game_dir.join(path), text).unwrap();
+        }
+        for path in [
+            "reshade-shaders/Shaders/Bloom.fx",
+            "reshade-presets/Look.ini",
+        ] {
+            fs::create_dir_all(staging.join(path).parent().unwrap()).unwrap();
+            fs::write(staging.join(path), "new").unwrap();
+        }
+        let pack = Pack::parse(
+            "p",
+            Origin::Bundled,
+            "games: {exe: [g.exe]}\ncheck: x\nfolders: [reshade-shaders, reshade-presets]\nbackup: [reshade-presets]\n",
+        )
+        .unwrap();
+
+        let mut backup = Backup::new(&game_dir, "update");
+        swap_in(&pack, &staging, &game_dir, &mut backup).unwrap();
+        let saved = backup.finish().unwrap().unwrap();
+
+        assert_eq!(
+            fs::read_to_string(game_dir.join("reshade-shaders/Shaders/Bloom.fx")).unwrap(),
+            "new"
+        );
+        assert!(!game_dir.join("reshade-shaders/Shaders/Mine.fx").exists());
+        assert_eq!(
+            fs::read_to_string(saved.join("reshade-presets/Look.ini")).unwrap(),
+            "my edits"
+        );
+        assert_eq!(
+            fs::read_to_string(saved.join("reshade-shaders/Shaders/Mine.fx")).unwrap(),
+            "my own shader"
+        );
+        assert!(
+            !saved.join("reshade-shaders/Shaders/Bloom.fx").exists(),
+            "the release has it"
+        );
+
+        // Restoring puts the presets back and merges the user's shader in.
+        crate::backups::restore(&game_dir, None).unwrap();
+        assert_eq!(
+            fs::read_to_string(game_dir.join("reshade-presets/Look.ini")).unwrap(),
+            "my edits"
+        );
+        assert!(game_dir.join("reshade-shaders/Shaders/Mine.fx").is_file());
+        assert!(game_dir.join("reshade-shaders/Shaders/Bloom.fx").is_file());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_broken_pack_file_is_reported_not_fatal() {
+        let dir = std::env::temp_dir().join(format!("lzshade-test-packs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("gposingway.yaml"),
+            "games: {exe: [x.exe]}\ncheck: x\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("other.yaml"),
+            "games: {exe: [x.exe]}\ncheck: x\nfolders: [a]\n",
+        )
+        .unwrap();
+        fs::write(dir.join("notes.txt"), "not a pack").unwrap();
+
+        let loaded = load(&dir).unwrap();
+        let names: Vec<&str> = loaded.packs.iter().map(|p| p.name.as_str()).collect();
+        // The broken override doesn't fall back to the built-in pack.
+        assert_eq!(names, ["other"]);
+        assert_eq!(loaded.broken.len(), 1);
+        assert!(
+            loaded.broken[0].contains("gposingway.yaml"),
+            "{}",
+            loaded.broken[0]
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -532,6 +730,11 @@ mod tests {
                 "p",
                 "games: {exe: [g.exe]}\ncheck: x\nfolders: [a]\nversion: 1\n",
                 "version",
+            ),
+            (
+                "p",
+                "games: {exe: [g.exe]}\ncheck: x\nfolders: [a]\nbackup: [b]\n",
+                "isn't one of its `folders`",
             ),
         ] {
             let err = format!(

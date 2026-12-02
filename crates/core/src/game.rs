@@ -47,6 +47,8 @@ pub struct GameInstall {
     pub d3dcompiler: bool,
     /// The shader packs that match the game (less any its file skips).
     pub packs: Vec<Pack>,
+    /// Pack files that couldn't be read, so may be missing from `packs`.
+    pub pack_errors: Vec<String>,
     /// Extra shader repositories, in the file's order.
     pub repos: Vec<Repo>,
     #[serde(skip)]
@@ -178,6 +180,11 @@ pub fn detect_game(config: &GameConfig, overrides: &Overrides) -> Result<GameIns
         }
     };
 
+    let packs::Loaded {
+        packs,
+        broken: pack_errors,
+    } = packs::for_game(config)?;
+
     Ok(GameInstall {
         id: config.id.clone(),
         name: config.name.clone(),
@@ -187,7 +194,8 @@ pub fn detect_game(config: &GameConfig, overrides: &Overrides) -> Result<GameIns
         prefix,
         config_file: config.file.clone(),
         d3dcompiler: config.d3dcompiler,
-        packs: packs::for_game(config)?,
+        packs,
+        pack_errors,
         repos: config.repos.clone(),
         reshade_ini: config.reshade_ini.clone(),
         hooks: config.hooks.clone(),

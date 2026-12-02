@@ -18,13 +18,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::backups::Backup;
 use crate::game::GameInstall;
 use crate::games::IniSetting;
 use crate::hooks::{self, Hook};
 use crate::packs::{self, Pack, Release};
 use crate::report::Reporter;
 use crate::repos::{self, Repo};
-use crate::reshade::{self, Installed};
+use crate::reshade::{self, Installed, SearchPaths};
 use crate::state::State;
 use crate::wine::DllKind;
 use crate::{addon, d3dcompiler, fsutil, ini};
@@ -93,10 +94,14 @@ pub struct Plan {
     pub other_prefix: bool,
     /// The extra shader repositories, in the order they were added.
     pub repos: Vec<RepoPlan>,
-    /// ReShade.ini's search paths don't include the repos' folder yet.
-    pub repo_search_paths: bool,
+    /// Search paths the repos and packs need that ReShade.ini doesn't list.
+    pub search_paths: SearchPaths,
     /// Settings from the game's file that ReShade.ini doesn't have yet.
     pub reshade_ini: Vec<IniSetting>,
+    /// Things to know that don't stop the plan, one sentence each.
+    pub notes: Vec<String>,
+    /// Pack files that couldn't be read (see [`GameInstall::pack_errors`]).
+    pub pack_errors: Vec<String>,
 }
 
 /// What one shader pack needs.
@@ -136,7 +141,7 @@ impl Plan {
             && !self.reshade.is_needed()
             && self.packs.iter().all(|pack| !pack.is_needed())
             && !self.addon.is_needed()
-            && !self.repo_search_paths
+            && self.search_paths.is_empty()
             && self.reshade_ini.is_empty()
             && self.repos.iter().all(|repo| !repo.action.is_needed())
     }
@@ -164,7 +169,7 @@ impl Plan {
         if self.d3dcompiler.is_needed() {
             changes.push("d3dcompiler".to_owned());
         }
-        if self.repo_search_paths || !self.reshade_ini.is_empty() {
+        if !self.search_paths.is_empty() || !self.reshade_ini.is_empty() {
             changes.push("reshade.ini".to_owned());
         }
         changes
@@ -261,6 +266,20 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
                 if !reshade::is_version(&version) {
                     bail!("{version:?} isn't a ReShade version number");
                 }
+                // An older ReShade wouldn't load lzshade's add-on, so updates
+                // at game start would quietly stop.
+                if matches!(options.reshade, ReshadeChoice::Pin(_))
+                    && reshade::is_older(&version, addon::MIN_RESHADE)
+                    && addon::updates_at_game_start(&game_dir)
+                {
+                    bail!(
+                        "lzshade's add-on needs ReShade {} or newer, so with ReShade {version} the \
+                         game would stop updating as it starts; pin {} or newer, or turn those \
+                         updates off first with `lzshade auto-update off`",
+                        addon::MIN_RESHADE,
+                        addon::MIN_RESHADE
+                    );
+                }
                 // Only to say whether a newer one is out, so a failure here
                 // shouldn't stop the update.
                 let latest = (options.reshade == ReshadeChoice::AsBefore)
@@ -273,6 +292,18 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
                 (latest.clone(), false, Some(latest))
             }
         };
+
+    let mut notes = Vec::new();
+    if reshade_pinned
+        && reshade::is_older(&reshade_version, addon::MIN_RESHADE)
+        && addon::updates_at_game_start(&game_dir)
+    {
+        notes.push(format!(
+            "ReShade is pinned at {reshade_version}, which doesn't load lzshade's add-on \
+             ({} or newer does), so nothing updates as the game starts",
+            addon::MIN_RESHADE
+        ));
+    }
 
     let reshade = reshade_action(
         &reshade::installed(&game_dir)?,
@@ -352,7 +383,7 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
             }
         })
         .collect();
-    let repo_search_paths = !repos.is_empty() && !repos::has_search_paths(&game_dir)?;
+    let search_paths = reshade::missing_search_paths(&game_dir, &wanted_search_paths(install))?;
     let reshade_ini = missing_ini_settings(&game_dir, &install.reshade_ini)?;
 
     Ok(Plan {
@@ -366,7 +397,9 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
         addon: addon::action(&game_dir)?,
         other_prefix,
         repos,
-        repo_search_paths,
+        search_paths,
+        notes,
+        pack_errors: install.pack_errors.clone(),
         reshade_ini,
     })
 }
@@ -444,7 +477,8 @@ pub struct Summary {
     pub packs_installed: Vec<(String, String, usize)>,
     /// Files packs put in because the game had none: file, then pack.
     pub files_added: Vec<(String, String)>,
-    /// Where replaced files in the game folder were moved.
+    /// The backup of what the install replaced, if it replaced anything
+    /// worth keeping.
     pub backup: Option<PathBuf>,
     /// Shader repositories installed or updated, by name.
     pub repos_installed: Vec<String>,
@@ -500,7 +534,10 @@ pub fn apply(
         hooks::run(install, Hook::BeforeUpdate, &[], reporter)?;
     }
 
-    let mut backup = None;
+    let mut backup = Backup::new(
+        &game_dir,
+        format!("before installing {}", plan.changes().join(", ")),
+    );
 
     // Files packs only add when the game has none (like a ReShade.ini to
     // start from) go first, since the add-on's settings go in ReShade.ini.
@@ -526,8 +563,7 @@ pub fn apply(
         }
         let staging = fsutil::fresh_staging(&game_dir)?;
         let files = packs::extract(&pack.pack, release, zip, &staging, reporter)?;
-        let folders: Vec<&str> = pack.pack.folders.iter().map(String::as_str).collect();
-        fsutil::swap_in(&staging, &game_dir, &folders, &mut backup)?;
+        packs::swap_in(&pack.pack, &staging, &game_dir, &mut backup)?;
         fsutil::remove_path(&staging)?;
         // Recorded only once the files are in: a held-back download keeps
         // the old version on record, so the next update still installs it.
@@ -549,8 +585,8 @@ pub fn apply(
             .insert(repo.repo.name.clone(), (*commit).clone());
         repos_installed.push(repo.repo.name.clone());
     }
-    if plan.repo_search_paths || !repos_installed.is_empty() {
-        repos::add_search_paths(&game_dir)?;
+    if changing {
+        reshade::add_search_paths(&game_dir, &wanted_search_paths(install))?;
     }
     state
         .repos
@@ -579,7 +615,9 @@ pub fn apply(
             "Installing ReShade {} as dxgi.dll",
             plan.reshade_version
         ));
-        fsutil::move_aside_into(&game_dir, &[reshade::DLL_NAME], &mut backup)?;
+        // Moved rather than overwritten: Windows can't replace a DLL the
+        // running game has loaded, but it can rename it.
+        backup.take_whole(&[reshade::DLL_NAME])?;
         reshade::install_dll(&game_dir, dll)?;
     }
 
@@ -607,6 +645,7 @@ pub fn apply(
     }
     state.save(&install.id)?;
 
+    let backup = backup.finish()?;
     let changes = plan.changes();
     if changing {
         hooks::run(install, Hook::AfterUpdate, &changes, reporter)?;
@@ -621,6 +660,18 @@ pub fn apply(
         ini_settings,
         changes,
     })
+}
+
+/// The search paths ReShade needs for the game's repos and packs.
+fn wanted_search_paths(install: &GameInstall) -> SearchPaths {
+    let mut wanted = SearchPaths::default();
+    if !install.repos.is_empty() {
+        wanted.extend(&repos::search_paths());
+    }
+    for pack in &install.packs {
+        wanted.extend(&pack.search_paths);
+    }
+    wanted
 }
 
 /// The settings from a game's file that its ReShade.ini doesn't have yet.

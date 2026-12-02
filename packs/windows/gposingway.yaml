@@ -23,4 +23,13 @@ check: |
 # The zip's two folders replace the game's; its ReShade.ini only goes in
 # when the game has none.
 folders: [reshade-shaders, reshade-presets]
+# Presets are where your own edits go, so a replaced copy is kept whole;
+# from the shaders only files the new release lacks are kept.
+backup: [reshade-presets]
 if_missing: [ReShade.ini]
+
+# Where ReShade finds the effects and textures, in case the game's own
+# ReShade.ini (kept over gposingway's) doesn't say.
+search_paths:
+  effects: ['.\reshade-shaders\Shaders\**']
+  textures: ['.\reshade-shaders\Textures\**']

@@ -5,7 +5,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 use crate::report::{Reporter, Unit};
@@ -74,6 +74,12 @@ pub fn download_file(url: &str, dest: &Path, reporter: &dyn Reporter) -> Result<
     let mut buf = vec![0; 256 * 1024];
     let mut done = 0;
     loop {
+        if reporter.cancelled() {
+            drop(out);
+            let _ = fs::remove_file(&part);
+            reporter.progress_done();
+            bail!("cancelled");
+        }
         let n = match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,

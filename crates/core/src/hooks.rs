@@ -15,8 +15,12 @@
 //!   changed, comma-separated: `addon`, `pack:<name>`, `repo:<name>`,
 //!   `reshade`, `d3dcompiler`, `reshade.ini`
 
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
@@ -59,8 +63,8 @@ pub fn has(install: &GameInstall, hook: Hook) -> bool {
     hook.script(install).is_some()
 }
 
-/// Runs `hook` if the game's file has it, with its output going where
-/// lzshade's does. `updated` names what this run changed.
+/// Runs `hook` if the game's file has it, passing each line it prints (to
+/// stdout or stderr) to `reporter`. `updated` names what this run changed.
 pub fn run(
     install: &GameInstall,
     hook: Hook,
@@ -71,10 +75,11 @@ pub fn run(
         return Ok(());
     };
     reporter.step(&format!("Running the {} hook", hook.name()));
-    let status = game_command(install, &install.shell, script, hook.name())?
+    let mut command = game_command(install, &install.shell, script, hook.name())?;
+    command
         .env("LZSHADE_HOOK", hook.name())
-        .env("LZSHADE_UPDATED", updated.join(","))
-        .status()
+        .env("LZSHADE_UPDATED", updated.join(","));
+    let status = run_reporting(command, reporter)
         .with_context(|| format!("running the {} hook", hook.name()))?;
     if !status.success() {
         bail!(
@@ -84,6 +89,60 @@ pub fn run(
         );
     }
     Ok(())
+}
+
+/// Runs `command`, passing each line it prints to stdout or stderr to
+/// `reporter` as it comes, and returns how it exited.
+///
+/// Each pipe is read on a thread of its own, so a script that fills one
+/// can't stall, and lines reach `reporter` on this thread (it needn't be
+/// `Send`). Once the script exits, whatever is left is passed on and lzshade
+/// moves on, even if something the script started in the background still
+/// holds the pipes.
+fn run_reporting(mut command: Command, reporter: &dyn Reporter) -> io::Result<ExitStatus> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let (sender, lines) = mpsc::channel::<String>();
+    let pipes: [Option<Box<dyn Read + Send>>; 2] = [
+        child
+            .stdout
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+    ];
+    for pipe in pipes.into_iter().flatten() {
+        let sender = sender.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(pipe).split(b'\n') {
+                let Ok(line) = line else {
+                    break;
+                };
+                let line = String::from_utf8_lossy(&line);
+                if sender.send(line.trim_end_matches('\r').to_owned()).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(sender);
+    loop {
+        match lines.recv_timeout(Duration::from_millis(50)) {
+            Ok(line) => reporter.output(&line),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return child.wait(),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(status) = child.try_wait()? {
+                    // Give the readers a moment to pass on the last lines.
+                    while let Ok(line) = lines.recv_timeout(Duration::from_millis(100)) {
+                        reporter.output(&line);
+                    }
+                    return Ok(status);
+                }
+            }
+        }
+    }
 }
 
 /// Runs a pack's `check` script and returns its output, failing with what
@@ -174,4 +233,81 @@ fn shell(shell_command: &[String], script: &str, name: &str) -> Result<Command> 
         command.arg(format!("lzshade-{name}"));
     }
     Ok(command)
+}
+
+// The test scripts are shell.
+#[cfg(all(test, unix))]
+mod tests {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    use super::*;
+    use crate::game::Source;
+    use crate::games::Hooks;
+    use crate::platform;
+
+    #[derive(Default)]
+    struct Collect(RefCell<Vec<String>>);
+
+    impl Reporter for Collect {
+        fn step(&self, _message: &str) {}
+        fn output(&self, line: &str) {
+            self.0.borrow_mut().push(line.to_owned());
+        }
+    }
+
+    fn install(after_update: &str) -> GameInstall {
+        GameInstall {
+            id: "test".into(),
+            name: "Test".into(),
+            source: Source::Manual,
+            game_dir: PathBuf::from("/nonexistent"),
+            exe_name: "test.exe".into(),
+            prefix: None,
+            config_file: PathBuf::from("test.yaml"),
+            d3dcompiler: false,
+            packs: Vec::new(),
+            pack_errors: Vec::new(),
+            repos: Vec::new(),
+            reshade_ini: Vec::new(),
+            hooks: Hooks {
+                after_update: Some(after_update.into()),
+                ..Hooks::default()
+            },
+            shell: platform::SHELL
+                .iter()
+                .map(|arg| (*arg).to_owned())
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn passes_on_both_streams_and_doesnt_wait_for_background_work() {
+        let collect = Collect::default();
+        let started = Instant::now();
+        run(
+            &install("echo out; echo err >&2; echo \"$LZSHADE_UPDATED\"; sleep 30 &"),
+            Hook::AfterUpdate,
+            &["pack:p".into()],
+            &collect,
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "waited for the background sleep"
+        );
+        let mut lines = collect.0.into_inner();
+        lines.sort();
+        assert_eq!(lines, ["err", "out", "pack:p"]);
+
+        let err = run(
+            &install("exit 3"),
+            Hook::AfterUpdate,
+            &[],
+            &Collect::default(),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("after_update"), "{err:#}");
+    }
 }

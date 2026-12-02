@@ -1,6 +1,7 @@
 //! One module per `lzshade` subcommand.
 
 pub mod auto_update;
+pub mod backup;
 pub mod game;
 pub mod install;
 pub mod repo;

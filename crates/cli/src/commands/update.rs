@@ -35,7 +35,10 @@ pub fn update_one(install: &GameInstall, check: bool) -> Result<()> {
     let summary = install::apply(install, &plan, &ApplyOptions::default(), &reporter)?;
     println!();
     match &summary.backup {
-        Some(backup) => println!("Done. Replaced files were moved to {}.", backup.display()),
+        Some(backup) => println!(
+            "Done. A backup of what it replaced is in {}.",
+            backup.display()
+        ),
         None => println!("Done."),
     }
     Ok(())

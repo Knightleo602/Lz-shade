@@ -5,9 +5,10 @@ use std::io;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::report::Reporter;
+use crate::state::State;
 use crate::{archive, download, fsutil, paths, pe};
 
 pub const RESHADE_URL: &str = "https://reshade.me";
@@ -57,7 +58,40 @@ pub fn fetch_dll(version: &str, reporter: &dyn Reporter) -> Result<Vec<u8>> {
     }
     fsutil::write_atomic(&cached, &bytes)?;
     fs::remove_file(&installer).with_context(|| format!("removing {}", installer.display()))?;
+    prune_cache(version)?;
     Ok(bytes)
+}
+
+/// Deletes cached ReShade DLLs other than `keep`, except versions some
+/// game's install record still names (a pinned one, say).
+fn prune_cache(keep: &str) -> Result<()> {
+    let in_use: Vec<String> = State::all()?
+        .into_values()
+        .filter_map(|state| state.reshade_version)
+        .collect();
+    let cache = paths::cache_dir()?;
+    for entry in fs::read_dir(&cache).with_context(|| format!("listing {}", cache.display()))? {
+        let path = entry?.path();
+        let Some(version) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(cached_version)
+        else {
+            continue;
+        };
+        if version != keep && !in_use.iter().any(|used| used == version) {
+            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The version in a cached DLL's name, `ReShade64-<version>-Addon.dll`.
+fn cached_version(file_name: &str) -> Option<&str> {
+    file_name
+        .strip_prefix("ReShade64-")?
+        .strip_suffix("-Addon.dll")
+        .filter(|version| is_version(version))
 }
 
 /// Whether [`fetch_dll`] would find `version` without downloading.
@@ -143,6 +177,133 @@ pub fn is_version(s: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Folders ReShade looks in for effects and textures, as ReShade.ini lists
+/// them (`.\folder\Shaders\**`, relative to the game folder).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchPaths {
+    #[serde(default)]
+    pub effects: Vec<String>,
+    #[serde(default)]
+    pub textures: Vec<String>,
+}
+
+impl SearchPaths {
+    pub fn is_empty(&self) -> bool {
+        self.effects.is_empty() && self.textures.is_empty()
+    }
+
+    /// Adds `other`'s paths that aren't here yet.
+    pub fn extend(&mut self, other: &SearchPaths) {
+        for (mine, theirs) in [
+            (&mut self.effects, &other.effects),
+            (&mut self.textures, &other.textures),
+        ] {
+            for path in theirs {
+                if !mine.iter().any(|have| have.eq_ignore_ascii_case(path)) {
+                    mine.push(path.clone());
+                }
+            }
+        }
+    }
+
+    /// Every path, for messages.
+    pub fn all(&self) -> Vec<&str> {
+        self.effects
+            .iter()
+            .chain(&self.textures)
+            .map(String::as_str)
+            .collect()
+    }
+}
+
+const EFFECT_KEY: &str = "EffectSearchPaths";
+const TEXTURE_KEY: &str = "TextureSearchPaths";
+
+/// Which of `wanted` the game's ReShade.ini doesn't list yet.
+pub fn missing_search_paths(game_dir: &Path, wanted: &SearchPaths) -> Result<SearchPaths> {
+    let ini = read_ini(game_dir)?;
+    let missing = |key: &str, paths: &[String]| -> Vec<String> {
+        let list = crate::ini::get(&ini, "GENERAL", key);
+        paths
+            .iter()
+            .filter(|path| !lists(list, path))
+            .cloned()
+            .collect()
+    };
+    Ok(SearchPaths {
+        effects: missing(EFFECT_KEY, &wanted.effects),
+        textures: missing(TEXTURE_KEY, &wanted.textures),
+    })
+}
+
+/// Adds `wanted`'s paths to ReShade.ini's search paths, after the ones it
+/// lists already. Writes the file only if something was missing.
+pub fn add_search_paths(game_dir: &Path, wanted: &SearchPaths) -> Result<()> {
+    let mut ini = read_ini(game_dir)?;
+    let mut changed = false;
+    for (key, paths) in [
+        (EFFECT_KEY, &wanted.effects),
+        (TEXTURE_KEY, &wanted.textures),
+    ] {
+        for path in paths {
+            let current = crate::ini::get(&ini, "GENERAL", key);
+            if lists(current, path) {
+                continue;
+            }
+            let value = match current.map(str::trim).filter(|v| !v.is_empty()) {
+                Some(current) => format!("{current},{path}"),
+                None => path.clone(),
+            };
+            ini = crate::ini::set(&ini, "GENERAL", key, Some(&value));
+            changed = true;
+        }
+    }
+    if changed {
+        fsutil::write_atomic(&game_dir.join(INI_NAME), ini.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Whether a comma-separated ReShade path list includes `path`.
+fn lists(list: Option<&str>, path: &str) -> bool {
+    list.is_some_and(|list| {
+        list.split(',')
+            .any(|entry| entry.trim().eq_ignore_ascii_case(path))
+    })
+}
+
+fn read_ini(game_dir: &Path) -> Result<String> {
+    let path = game_dir.join(INI_NAME);
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(text),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Whether version `a` is older than `b`, comparing number by number
+/// (so 6.10.0 is newer than 6.8.0). Missing numbers count as 0.
+pub fn is_older(a: &str, b: &str) -> bool {
+    let numbers = |version: &str| -> Vec<u64> {
+        version
+            .split('.')
+            .map(|part| part.parse().unwrap_or(0))
+            .collect()
+    };
+    let (a, b) = (numbers(a), numbers(b));
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (
+            a.get(i).copied().unwrap_or(0),
+            b.get(i).copied().unwrap_or(0),
+        );
+        if x != y {
+            return x < y;
+        }
+    }
+    false
+}
+
 /// What sits at `game/dxgi.dll`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
@@ -174,6 +335,60 @@ pub fn installed(game_dir: &Path) -> Result<Installed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adds_missing_search_paths_once() {
+        let dir = std::env::temp_dir().join(format!("lzshade-test-paths-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(INI_NAME),
+            "[GENERAL]\nEffectSearchPaths=.\\reshade-shaders\\Shaders\\**\n",
+        )
+        .unwrap();
+        let wanted = SearchPaths {
+            effects: vec![
+                r".\RESHADE-shaders\Shaders\**".into(),
+                r".\lzshade-shaders\Shaders\**".into(),
+            ],
+            textures: vec![r".\lzshade-shaders\Textures\**".into()],
+        };
+        let missing = missing_search_paths(&dir, &wanted).unwrap();
+        assert_eq!(missing.effects, [r".\lzshade-shaders\Shaders\**"]);
+        assert_eq!(missing.textures, [r".\lzshade-shaders\Textures\**"]);
+
+        add_search_paths(&dir, &wanted).unwrap();
+        let ini = fs::read_to_string(dir.join(INI_NAME)).unwrap();
+        assert!(
+            ini.contains(
+                r"EffectSearchPaths=.\reshade-shaders\Shaders\**,.\lzshade-shaders\Shaders\**"
+            ),
+            "{ini}"
+        );
+        assert!(
+            ini.contains(r"TextureSearchPaths=.\lzshade-shaders\Textures\**"),
+            "{ini}"
+        );
+        assert!(missing_search_paths(&dir, &wanted).unwrap().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reads_cached_dll_names() {
+        assert_eq!(cached_version("ReShade64-6.8.0-Addon.dll"), Some("6.8.0"));
+        assert_eq!(cached_version("ReShade64-x-Addon.dll"), None);
+        assert_eq!(cached_version("d3dcompiler_47.dll"), None);
+        assert_eq!(cached_version("gposingway-8.3.1.zip"), None);
+    }
+
+    #[test]
+    fn compares_versions_as_numbers() {
+        assert!(is_older("6.7.3", "6.8.0"));
+        assert!(!is_older("6.10.0", "6.8.0"));
+        assert!(!is_older("6.8", "6.8.0"));
+        assert!(!is_older("6.8.0", "6.8.0"));
+        assert!(is_older("5.9.2", "6.0"));
+    }
 
     #[test]
     fn finds_addon_build_and_skips_others() {

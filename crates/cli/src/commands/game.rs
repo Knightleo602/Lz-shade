@@ -69,7 +69,7 @@ fn add_from_steam(
     // them a second time.
     let mut text = games::steam_file(name, game.app_id, &exe, &games::standard_repos());
     let draft = GameConfig::parse(id, &games::file_path(id)?, &text)?;
-    if !packs::for_game(&draft)?.is_empty() {
+    if !packs::for_game(&draft)?.packs.is_empty() {
         text = games::steam_file(name, game.app_id, &exe, &[]);
     }
     let config = games::create(id, &text)?;
@@ -130,11 +130,14 @@ fn describe_new(config: &GameConfig, steam_game: Option<&SteamGame>) {
     }
     match packs::for_game(config) {
         Ok(found) => {
-            for pack in found {
+            for pack in found.packs {
                 row(
                     "shaders",
                     &format!("{} (pack, found for this game)", pack.name),
                 );
+            }
+            for error in found.broken {
+                row("pack file", &format!("couldn't be read: {error}"));
             }
         }
         Err(err) => row("packs", &format!("couldn't be read: {err:#}")),

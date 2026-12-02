@@ -4,7 +4,7 @@ use anyhow::Result;
 use lzshade_core::d3dcompiler::Removal;
 use lzshade_core::game::{self, GameInstall, Overrides};
 use lzshade_core::uninstall::{self, Summary};
-use lzshade_core::{fsutil, paths};
+use lzshade_core::{backups, fsutil, paths};
 
 use crate::output::{TermReporter, command_for, confirm, megabytes, row};
 
@@ -83,7 +83,7 @@ fn print_summary(summary: &Summary, plan: &uninstall::Plan, install: &GameInstal
     if !plan.purge_dirs.is_empty() {
         return;
     }
-    let backups = fsutil::dir_size(&game_dir.join(fsutil::BACKUP_DIR));
+    let backups = fsutil::dir_size(&game_dir.join(backups::DIR));
     let data = paths::data_dir().map_or(0, |dir| fsutil::dir_size(&dir));
     if backups + data > 0 {
         println!();
