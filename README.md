@@ -314,8 +314,10 @@ and screenshots.
 
 `lzshade uninstall --purge` deletes those files instead, along with every
 backup and ReShade's compiled-shader cache in the prefix. Once no other game
-has an install, it also deletes lzshade's downloads and state. It lists
-everything and asks first; `--yes` skips the question.
+has an install, it also deletes lzshade's downloads and state, keeping any
+`bin`, `cache` or `backups` folder in the data folder that holds files
+lzshade didn't make. It lists everything and asks first; `--yes` skips the
+question.
 
 ## Where files live
 

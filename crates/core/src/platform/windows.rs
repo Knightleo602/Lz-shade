@@ -1,20 +1,30 @@
 //! Windows: games run as they are, and Windows ships d3dcompiler_47.
 
 use std::ffi::OsString;
+use std::fs::File;
+use std::io;
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use anyhow::Result;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_SUCCESS, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    CloseHandle, ERROR_SUCCESS, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    SetHandleInformation,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
 };
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
@@ -136,19 +146,93 @@ pub fn detach(command: &mut Command) {
     command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
 }
 
-/// Nothing to do: [`kill_tree`] finds a script's children by their parent.
-pub fn own_process_group(_command: &mut Command) {}
+/// A script in a job object of its own, so [`ScriptTree::kill`] also stops
+/// whatever it starts, even processes whose parent has already exited.
+///
+/// Ctrl+C reaches the script as it does lzshade, since they share the
+/// console, so nothing needs passing on.
+pub struct ScriptTree {
+    /// Null if the job couldn't be made, and then `taskkill` finds the
+    /// script's children by their parent instead.
+    job: HANDLE,
+}
 
-/// Kills `child` and the processes it started.
-pub fn kill_tree(child: &mut Child) {
-    let _ = Command::new("taskkill")
-        .args(["/T", "/F", "/PID", &child.id().to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
-    let _ = child.kill();
+impl ScriptTree {
+    pub fn spawn(command: &mut Command) -> io::Result<(Child, Self)> {
+        let child = command.spawn()?;
+        // A script is put in the job as soon as it starts, well before it
+        // can have started anything itself.
+        // SAFETY: a job with no name or security attributes; the process
+        // handle is `child`'s own, open while `child` is.
+        let job = unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if !job.is_null() && AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) == 0
+            {
+                CloseHandle(job);
+                std::ptr::null_mut()
+            } else {
+                job
+            }
+        };
+        Ok((child, Self { job }))
+    }
+
+    /// Kills `child`, the script, and everything it started.
+    pub fn kill(&self, child: &mut Child) {
+        if self.job.is_null() {
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &child.id().to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        } else {
+            // SAFETY: the job handle is open until `self` is dropped.
+            unsafe {
+                TerminateJobObject(self.job, 1);
+            }
+        }
+        let _ = child.kill();
+    }
+}
+
+impl Drop for ScriptTree {
+    fn drop(&mut self) {
+        if !self.job.is_null() {
+            // SAFETY: the job handle is ours and closed only here. Closing it
+            // leaves running whatever the script left running, as on Linux.
+            unsafe {
+                CloseHandle(self.job);
+            }
+        }
+    }
+}
+
+/// Whether `path` still names the open `file`, rather than a file put in
+/// its place after it was deleted.
+pub fn same_file(file: &File, path: &Path) -> bool {
+    let Ok(named) = File::open(path) else {
+        return false;
+    };
+    match (file_id(file), file_id(&named)) {
+        (Some(open), Some(named)) => open == named,
+        _ => false,
+    }
+}
+
+/// The volume and index Windows identifies a file by.
+fn file_id(file: &File) -> Option<(u32, u32, u32)> {
+    // SAFETY: zeroed is valid for this plain struct, which the call fills;
+    // the handle is `file`'s own.
+    unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        (GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) != 0).then_some((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    }
 }
 
 /// Windows children inherit every inheritable handle, and the add-on's
