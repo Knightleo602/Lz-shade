@@ -1,6 +1,7 @@
 //! File operations that don't leave things half-done.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -11,12 +12,34 @@ use anyhow::{Context, Result};
 pub const STAGING_DIR: &str = ".lzshade-staging";
 
 /// Writes `bytes` to `path` through a temporary file and a rename, so the
-/// file is never seen half-written. A symlink at `path` is replaced, not followed.
+/// file is never seen half-written, even after a crash or power loss. A
+/// symlink at `path` (or at the temporary file's name) is replaced, not
+/// followed.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".lzshade-tmp");
     let tmp = PathBuf::from(tmp);
-    fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    // Left by an earlier run that was cut short. Removing it first, and
+    // creating the file new, means a symlink planted there isn't written
+    // through.
+    match fs::remove_file(&tmp) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+            return Err(err).with_context(|| format!("removing {}", tmp.display()));
+        }
+        _ => {}
+    }
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        });
+    if let Err(err) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("writing {}", tmp.display()));
+    }
     fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
 }
@@ -117,6 +140,12 @@ mod tests {
         write_atomic(&dir.join("link"), b"new").unwrap();
         assert_eq!(fs::read_to_string(dir.join("target")).unwrap(), "original");
         assert_eq!(fs::read_to_string(dir.join("link")).unwrap(), "new");
+
+        // A symlink waiting at the temporary name isn't written through.
+        std::os::unix::fs::symlink(dir.join("target"), dir.join("file.lzshade-tmp")).unwrap();
+        write_atomic(&dir.join("file"), b"mine").unwrap();
+        assert_eq!(fs::read_to_string(dir.join("target")).unwrap(), "original");
+        assert_eq!(fs::read_to_string(dir.join("file")).unwrap(), "mine");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -309,8 +309,10 @@ Screenshots are never touched. The game's `after_uninstall` hook runs last.
 
 `lzshade uninstall --purge` deletes those files instead, plus every backup,
 ReShade's compiled-shader cache in the prefix and, once no other game has an
-install, lzshade's downloads and state. It lists everything and asks first;
-`--yes` skips the question.
+install, lzshade's downloads and state. In lzshade's data folder it only
+deletes what lzshade made, keeping a `bin`, `cache` or `backups` folder that
+holds anything else. It lists everything and asks first; `--yes` skips the
+question.
 
 Set `LZSHADE_DATA_DIR` (and `LZSHADE_CONFIG_DIR` for the game files) to use
 different folders, for example to try things out against a fake game folder

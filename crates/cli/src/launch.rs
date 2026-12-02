@@ -51,25 +51,50 @@ pub fn run(overrides: &Overrides, report_to: Option<SocketAddr>) -> Result<()> {
 #[cfg(unix)]
 fn report_on_launch(address: SocketAddr, overrides: &Overrides) -> Result<()> {
     use std::net::TcpStream;
-    use std::os::fd::OwnedFd;
-    use std::process::{Command, Stdio};
     use std::time::Duration;
 
-    use anyhow::Context;
-
     let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_secs(5)) else {
-        // The add-on stopped waiting; update anyway, unheard.
-        return update_on_launch(overrides);
+        // The add-on stopped waiting, so ReShade may be loading shaders by
+        // now and nothing in the game folder may change. What's new can
+        // still be downloaded, detached like any background download, to go
+        // in at the next start.
+        return game::detect(overrides).and_then(|install| background::start(&install));
     };
     // Connected first, so that even failing to work out the game is the
     // add-on's to show, rather than leaving it waiting.
-    let install = match game::detect(overrides) {
-        Ok(install) => install,
+    let status = game::detect(overrides).and_then(|install| run_reporting_to(&install, &stream));
+    match status {
+        Ok(status) => {
+            // The update says why when it fails (and exits with 1). A child
+            // that crashed or was killed said nothing, so say it here, or
+            // the add-on would show its last line as the result.
+            if !status.success() && status.code() != Some(1) {
+                let _ = writeln!(
+                    stream,
+                    "Update failed: lzshade stopped unexpectedly ({status})"
+                );
+            }
+            std::process::exit(status.code().unwrap_or(1));
+        }
         Err(err) => {
             let _ = writeln!(stream, "Update failed: {err:#}");
             std::process::exit(1);
         }
-    };
+    }
+}
+
+/// Runs `lzshade update --on-launch` for `install` with `stream` as its
+/// stdin, stdout and stderr, and waits for it.
+#[cfg(unix)]
+fn run_reporting_to(
+    install: &GameInstall,
+    stream: &std::net::TcpStream,
+) -> Result<std::process::ExitStatus> {
+    use std::os::fd::OwnedFd;
+    use std::process::{Command, Stdio};
+
+    use anyhow::Context;
+
     let exe = std::env::current_exe().context("finding the lzshade binary")?;
     let mut command = Command::new(exe);
     command
@@ -80,16 +105,16 @@ fn report_on_launch(address: SocketAddr, overrides: &Overrides) -> Result<()> {
     if let Some(prefix) = &install.prefix {
         command.arg("--prefix").arg(prefix);
     }
-    let status = command
+    let connection = || -> Result<Stdio> { Ok(Stdio::from(OwnedFd::from(stream.try_clone()?))) };
+    command
         .args(["update", "--on-launch"])
         .env_remove("LD_PRELOAD")
         // The add-on answers on the same connection; see `may_install`.
-        .stdin(Stdio::from(OwnedFd::from(stream.try_clone()?)))
-        .stdout(Stdio::from(OwnedFd::from(stream.try_clone()?)))
-        .stderr(Stdio::from(OwnedFd::from(stream)))
+        .stdin(connection()?)
+        .stdout(connection()?)
+        .stderr(connection()?)
         .status()
-        .context("running the update")?;
-    std::process::exit(status.code().unwrap_or(1));
+        .context("running the update")
 }
 
 /// The add-on only asks for a connection when it runs lzshade under Wine.

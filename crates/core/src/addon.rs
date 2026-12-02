@@ -3,9 +3,10 @@
 //!
 //! ReShade loads `lzshade.addon64` from the game folder whichever launcher
 //! started the game. The add-on reads its settings from the `[LZSHADE]`
-//! section of ReShade.ini, starts the native lzshade under Wine (Wine can run
-//! Linux programs) and holds ReShade's first frame until it finishes, so the
-//! shaders that load are the updated ones.
+//! section of ReShade.ini, starts lzshade (the Linux binary through Wine,
+//! which can run Linux programs, or `lzshade.exe` on Windows) and holds
+//! ReShade's first shader load until it finishes, so the shaders that load
+//! are the updated ones.
 //!
 //! The add-on runs a copy of lzshade kept in lzshade's data folder, so
 //! rebuilding or moving the lzshade binary doesn't break it.
@@ -26,7 +27,8 @@ pub const MIN_RESHADE: &str = "6.8.0";
 pub const SECTION: &str = "LZSHADE";
 /// `1` or `0`: whether the add-on runs an update as the game starts.
 pub const AUTO_UPDATE_KEY: &str = "AutoUpdate";
-/// The Linux path of the lzshade binary the add-on starts.
+/// The path of the lzshade binary the add-on starts: a Linux path, run
+/// through Wine, or a Windows one.
 pub const COMMAND_KEY: &str = "Command";
 
 const INI_NAME: &str = "ReShade.ini";
@@ -41,7 +43,7 @@ pub const EMBEDDED: Option<&[u8]> = None;
 
 /// Where the copy of lzshade that the add-on runs is kept.
 pub fn helper_path() -> Result<PathBuf> {
-    Ok(paths::data_dir()?.join("bin").join(platform::BINARY_NAME))
+    Ok(paths::bin_dir()?.join(platform::BINARY_NAME))
 }
 
 /// What the add-on, its copy of lzshade and its settings in a game folder

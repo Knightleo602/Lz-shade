@@ -7,6 +7,7 @@ use lzshade_core::games::{self, Games};
 use lzshade_core::repos::{self, Repo};
 use lzshade_core::state::State;
 
+use crate::background::wait_for_downloads;
 use crate::cli::RepoCommand;
 use crate::commands::update;
 use crate::output::{TermReporter, command_for, row};
@@ -34,6 +35,7 @@ pub fn run(overrides: &Overrides, command: RepoCommand) -> Result<()> {
             }
             // Checking now catches a mistyped URL, or a repo without
             // shaders, before it's saved. The download stays cached.
+            let _downloads = wait_for_downloads()?;
             let commit = repos::latest_commit(&repo)?;
             let zip = repos::fetch(&repo, &commit, &TermReporter::new())?;
             repos::check_layout(&zip, &repo.name)?;

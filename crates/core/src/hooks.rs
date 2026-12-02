@@ -18,14 +18,23 @@
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Output, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
 use crate::game::GameInstall;
+use crate::platform;
 use crate::report::Reporter;
+
+/// How long a pack's `check` script or a `locate` script may run. They only
+/// look things up, so one that takes longer is stuck; it's stopped rather
+/// than left holding up an update, or lingering after every game start.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How much of a `check` or `locate` script's output is kept, per stream.
+const QUERY_OUTPUT_LIMIT: usize = 1024 * 1024;
 
 /// When a hook runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,9 +165,15 @@ pub fn run_check(
     shell_command: &[String],
     origin: &str,
 ) -> Result<Output> {
-    let output = game_command(install, shell_command, script, &format!("check-{pack}"))?
-        .output()
-        .with_context(|| format!("running {pack}'s check script"))?;
+    let command = game_command(install, shell_command, script, &format!("check-{pack}"))?;
+    let output = output_within(command, QUERY_TIMEOUT)
+        .with_context(|| format!("running {pack}'s check script"))?
+        .with_context(|| {
+            format!(
+                "{pack}'s check script in {origin} took over {} seconds, so it was stopped",
+                QUERY_TIMEOUT.as_secs()
+            )
+        })?;
     if !output.status.success() {
         bail!(
             "{pack}'s check script in {origin} failed ({}){}",
@@ -206,10 +221,17 @@ fn stderr_note(output: &Output) -> String {
 /// Runs a `locate` script and returns its output, failing with what it
 /// printed to stderr if it fails.
 pub fn run_locate(script: &str, shell_command: &[String], file: &Path) -> Result<Output> {
-    let output = shell(shell_command, script, "locate")?
-        .stdin(Stdio::null())
-        .output()
-        .context("running the locate script")?;
+    let mut command = shell(shell_command, script, "locate")?;
+    command.stdin(Stdio::null());
+    let output = output_within(command, QUERY_TIMEOUT)
+        .context("running the locate script")?
+        .with_context(|| {
+            format!(
+                "the locate script in {} took over {} seconds, so it was stopped",
+                file.display(),
+                QUERY_TIMEOUT.as_secs()
+            )
+        })?;
     if !output.status.success() {
         bail!(
             "the locate script in {} failed ({}){}",
@@ -219,6 +241,89 @@ pub fn run_locate(script: &str, shell_command: &[String], file: &Path) -> Result
         );
     }
     Ok(output)
+}
+
+/// Runs `command` and collects what it prints, like [`Command::output`], but
+/// gives up after `limit`: the script and whatever it started are killed
+/// and `None` returned. Once the script exits, lzshade keeps what it printed
+/// without waiting for anything it left running in the background that
+/// still holds its output, and only the first [`QUERY_OUTPUT_LIMIT`] bytes
+/// of each stream are kept.
+fn output_within(mut command: Command, limit: Duration) -> io::Result<Option<Output>> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (mut child, tree) = platform::ScriptTree::spawn(&mut command)?;
+    let stdout = Collected::start(
+        child
+            .stdout
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+    );
+    let stderr = Collected::start(
+        child
+            .stderr
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+    );
+
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            tree.kill(&mut child);
+            let _ = child.wait();
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    Ok(Some(Output {
+        status,
+        stdout: stdout.finish(),
+        stderr: stderr.finish(),
+    }))
+}
+
+/// What a pipe has delivered so far, read on a thread of its own.
+struct Collected {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    /// Closes when the pipe reaches its end.
+    done: mpsc::Receiver<()>,
+}
+
+impl Collected {
+    fn start(pipe: Option<Box<dyn Read + Send>>) -> Self {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let (finished, done) = mpsc::channel();
+        if let Some(mut pipe) = pipe {
+            let bytes = Arc::clone(&bytes);
+            thread::spawn(move || {
+                let mut chunk = [0; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let mut bytes = bytes.lock().unwrap_or_else(PoisonError::into_inner);
+                            let room = QUERY_OUTPUT_LIMIT.saturating_sub(bytes.len());
+                            // Past the limit it keeps reading, so the script
+                            // never blocks on a full pipe.
+                            bytes.extend_from_slice(&chunk[..n.min(room)]);
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                drop(finished);
+            });
+        }
+        Self { bytes, done }
+    }
+
+    /// Everything read, after giving the pipe a moment to finish.
+    fn finish(self) -> Vec<u8> {
+        let _ = self.done.recv_timeout(Duration::from_secs(1));
+        std::mem::take(&mut *self.bytes.lock().unwrap_or_else(PoisonError::into_inner))
+    }
 }
 
 /// `script` run by `shell_command`, as the last argument. With the usual
@@ -309,5 +414,55 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("after_update"), "{err:#}");
+    }
+
+    #[test]
+    fn stops_a_stuck_script() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo started; sleep 30"]);
+        let started = Instant::now();
+        let output = output_within(command, Duration::from_millis(300)).unwrap();
+        assert!(output.is_none());
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo out; echo err >&2; exit 2"]);
+        let output = output_within(command, Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.stdout, b"out\n");
+        assert_eq!(output.stderr, b"err\n");
+        assert_eq!(output.status.code(), Some(2));
+    }
+
+    #[test]
+    fn keeps_output_when_something_in_the_background_holds_the_pipe() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo version=1; sleep 5 &"]);
+        let started = Instant::now();
+        let output = output_within(command, Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.stdout, b"version=1\n");
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_stopped_script_takes_what_it_started_with_it() {
+        let marker =
+            std::env::temp_dir().join(format!("lzshade-test-orphan-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            &format!("(sleep 1; touch '{}') & sleep 30", marker.display()),
+        ]);
+        assert!(
+            output_within(command, Duration::from_millis(300))
+                .unwrap()
+                .is_none()
+        );
+        thread::sleep(Duration::from_millis(1500));
+        assert!(!marker.exists(), "the background job outlived the timeout");
     }
 }

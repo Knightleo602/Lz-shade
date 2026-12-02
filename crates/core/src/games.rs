@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -202,7 +202,13 @@ impl RawConfig {
         if self.name.trim().is_empty() {
             bail!("`name` is empty");
         }
-        if self.exe.is_absolute() || self.exe.file_name().is_none() {
+        let escapes = self.exe.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        });
+        if escapes || self.exe.file_name().is_none() {
             bail!(
                 "`exe` should be the exe's path inside the game's folder, like game/game.exe, not {}",
                 self.exe.display()
@@ -754,6 +760,12 @@ fn migrate(dir: &Path) -> Result<()> {
 
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     for (id, text) in &files {
+        // The id becomes a file name, so an odd one in an old games.json is
+        // skipped rather than allowed to put a file outside the games
+        // folder. games.json itself stays, so nothing is lost.
+        if !is_valid_id(id) {
+            continue;
+        }
         let path = dir.join(format!("{id}.yaml"));
         GameConfig::parse(id, &path, text)
             .with_context(|| format!("moving {id}'s settings to {}", path.display()))?;
@@ -1106,6 +1118,11 @@ hooks:
                 "name: G\nexe: /abs/g.exe\nlocate: {steam: 1}\n"
             })
             .unwrap_err()
+        );
+        assert!(err.contains("inside the game's folder"), "{err}");
+        let err = format!(
+            "{:#}",
+            parse("name: G\nexe: ../../elsewhere/g.exe\nlocate: {steam: 1}\n").unwrap_err()
         );
         assert!(err.contains("inside the game's folder"), "{err}");
     }
