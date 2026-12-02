@@ -21,7 +21,6 @@ use serde::Deserialize;
 use crate::platform::{self, Os};
 use crate::renderer::{Bitness, GraphicsApi};
 use crate::repos::Repo;
-use crate::state::State;
 use crate::{fsutil, paths, pe};
 
 /// Ready-made game files that `lzshade game add <id>` starts from, by id.
@@ -173,9 +172,6 @@ struct RawConfig {
     locate: Option<Locate>,
     d3dcompiler: Option<bool>,
     packs: Option<Vec<String>>,
-    /// From when packs picked their own games; replaced by `packs`. Only
-    /// read to move a file over (see [`upgrade_file`]).
-    skip_packs: Option<Vec<String>>,
     repos: Option<Vec<RepoEntry>>,
     reshade_ini: Option<BTreeMap<String, BTreeMap<String, Scalar>>>,
     hooks: Option<Hooks>,
@@ -281,7 +277,6 @@ impl RawConfig {
             locate: overlay(self.locate, over.locate, Locate::overlaid),
             d3dcompiler: over.d3dcompiler.or(self.d3dcompiler),
             packs: over.packs.or(self.packs),
-            skip_packs: over.skip_packs.or(self.skip_packs),
             repos: over.repos.or(self.repos),
             reshade_ini: overlay(self.reshade_ini, over.reshade_ini, |mut base, over| {
                 for (section, keys) in over {
@@ -322,12 +317,6 @@ impl RawConfig {
             );
         }
         let locate = locate.checked(os)?;
-        if self.skip_packs.is_some() {
-            bail!(
-                "`skip_packs` is gone: a game's file lists the packs it gets in `packs:`, \
-                 so drop `skip_packs` and leave those packs out of `packs:`"
-            );
-        }
         let packs = self.packs.unwrap_or_default();
         for (index, pack) in packs.iter().enumerate() {
             if !is_valid_id(pack) {
@@ -466,21 +455,9 @@ pub struct Games {
 }
 
 impl Games {
-    /// Reads every game's file, moving older settings files over first.
+    /// Reads every game's file.
     pub fn load() -> Result<Self> {
         let dir = paths::games_dir()?;
-        if !dir.exists() {
-            migrate(&dir)?;
-            // Everything just written lists its packs already.
-            mark_packs_listed(&dir);
-        }
-        // Files from before game files listed their packs get a list once,
-        // on the first read after upgrading; one written later without a
-        // list is left as it is.
-        let mut packs_to_list = (!dir.join(PACKS_LISTED_MARKER).exists())
-            .then(|| crate::packs::all().ok().map(|loaded| loaded.packs));
-        let mut all_listed = true;
-        let mut changed_any = false;
         let mut games = Games::default();
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -504,12 +481,6 @@ impl Games {
             }
             let loaded = fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))
-                .map(|text| {
-                    let upgrade = upgrade_file(id, &path, text, packs_to_list.as_mut());
-                    all_listed &= upgrade.complete;
-                    changed_any |= upgrade.saved;
-                    upgrade.text
-                })
                 .and_then(|text| GameConfig::parse(id, &path, &text));
             match loaded {
                 Ok(config) => {
@@ -519,15 +490,6 @@ impl Games {
                     games.broken.insert(id.to_owned(), format!("{err:#}"));
                 }
             }
-        }
-        if packs_to_list.is_some() && all_listed {
-            mark_packs_listed(&dir);
-        }
-        if changed_any {
-            // The copy of lzshade the add-on runs at game start may be an
-            // older one that can't read the upgraded files; it gets this
-            // one, as `install` and `update` would give it.
-            let _ = crate::addon::refresh_helper();
         }
         Ok(games)
     }
@@ -623,145 +585,6 @@ pub fn set_repos(config: &GameConfig, repos: &[Repo]) -> Result<()> {
     fsutil::write_atomic(&config.file, updated.as_bytes())
 }
 
-/// Marks a games folder whose files list their packs, so the one-time move
-/// from packs picking their own games isn't repeated.
-const PACKS_LISTED_MARKER: &str = ".packs-listed";
-
-fn mark_packs_listed(dir: &Path) {
-    // Without the marker the move is only tried again, which is harmless.
-    let _ = fs::write(dir.join(PACKS_LISTED_MARKER), "");
-}
-
-/// A comment FFXIV's file from older versions has, which pointed at
-/// `skip_packs`.
-const OLD_FFXIV_PACKS_COMMENT: &str = "\
-# gposingway's shaders and presets come from lzshade's built-in gposingway
-# pack, which knows FFXIV by its exe; `skip_packs: [gposingway]` turns it
-# off for this game.
-
-";
-
-/// What [`upgrade_file`] did.
-struct Upgrade {
-    text: String,
-    /// The file on disk was changed.
-    saved: bool,
-    /// Nothing is left to try again: a needed `packs:` list was written.
-    complete: bool,
-}
-
-/// Brings a game file from an older lzshade up to date, saving it if that
-/// changed anything, and returns the up-to-date text even when saving
-/// failed (it's tried again next time):
-///
-/// - `gposingway: true`, from before packs had files of their own, becomes
-///   `packs: [gposingway]`, and `false` becomes `packs: []`.
-/// - With `packs` (the one-time move, after upgrading: `Some(None)` when
-///   the pack files couldn't be read), a file without a `packs:` key, from
-///   when packs picked their own games, gets one naming the packs it was
-///   getting: each pack that suits the game, less any in its `skip_packs`,
-///   which goes.
-///
-/// A result that doesn't read back as a game file is never saved.
-fn upgrade_file(
-    id: &str,
-    path: &Path,
-    text: String,
-    packs: Option<&mut Option<Vec<crate::packs::Pack>>>,
-) -> Upgrade {
-    let mut upgraded = text.clone();
-    if let Some(line) = upgraded
-        .lines()
-        .find(|line| line.starts_with("gposingway:"))
-    {
-        let on = matches!(
-            line["gposingway:".len()..]
-                .split('#')
-                .next()
-                .unwrap_or_default()
-                .trim(),
-            "true" | "yes" | "on"
-        );
-        let block = if on {
-            "packs: [gposingway]\n"
-        } else {
-            "packs: []\n"
-        };
-        upgraded = replace_top_level(&upgraded, "gposingway", block);
-    }
-    let mut complete = true;
-    if let Some(packs) = packs
-        && !has_packs_key(&upgraded)
-    {
-        match packs
-            .as_deref()
-            .and_then(|available| list_packs(id, &upgraded, available))
-        {
-            Some(listed) => upgraded = listed,
-            None => complete = false,
-        }
-    }
-    if upgraded == text {
-        return Upgrade {
-            text,
-            saved: false,
-            complete,
-        };
-    }
-    if GameConfig::parse(id, path, &upgraded).is_err() {
-        return Upgrade {
-            text,
-            saved: false,
-            complete: false,
-        };
-    }
-    // Through a symlink to the file it points at, so a link kept in a
-    // dotfiles folder stays a link.
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let saved = fsutil::write_atomic(&target, upgraded.as_bytes()).is_ok();
-    Upgrade {
-        text: upgraded,
-        saved,
-        complete: complete && saved,
-    }
-}
-
-/// Whether the file has a `packs` key, at the top or in a system's block,
-/// even an empty one. A file that can't be read counts as having one, so
-/// it's left alone.
-fn has_packs_key(text: &str) -> bool {
-    let Ok(value) = serde_saphyr::from_str::<serde_json::Value>(text) else {
-        return true;
-    };
-    let has = |value: &serde_json::Value| {
-        value
-            .as_object()
-            .is_some_and(|map| map.contains_key("packs"))
-    };
-    has(&value)
-        || ["linux", "windows"]
-            .iter()
-            .any(|key| value.get(key).is_some_and(has))
-}
-
-/// `text` with a `packs:` list naming the packs the game was getting, chosen
-/// among `available`. `None` when the file can't be read well enough to
-/// tell which, or the result wouldn't read back with that list.
-fn list_packs(id: &str, text: &str, available: &[crate::packs::Pack]) -> Option<String> {
-    let raw: RawConfig = serde_saphyr::from_str(text).ok()?;
-    let (raw, _) = raw.for_os(Os::CURRENT).ok()?;
-    let exe = raw.exe.as_deref()?.file_name()?.to_str()?.to_owned();
-    let steam = raw.locate.as_ref().and_then(|locate| locate.steam);
-    let skipped = raw.skip_packs.unwrap_or_default();
-    let names: Vec<String> = crate::packs::suggested_from(available, id, &exe, steam)
-        .into_iter()
-        .filter(|name| !skipped.contains(name))
-        .collect();
-    let listed = with_packs_list(&text.replace(OLD_FFXIV_PACKS_COMMENT, ""), &names);
-    let check = GameConfig::parse(id, Path::new(""), &listed).ok()?;
-    (check.packs == names).then_some(listed)
-}
-
 /// `names` as a YAML list on one line.
 fn yaml_list(names: &[String]) -> String {
     let items: Vec<String> = names.iter().map(|name| yaml_str(name)).collect();
@@ -774,34 +597,6 @@ fn packs_block(names: &[String]) -> String {
         "# Shader packs this game gets, by name.\npacks: {}\n",
         yaml_list(names)
     )
-}
-
-/// `text` with a top-level `packs:` list: in place of `skip_packs` if the
-/// file has it, otherwise just before its `repos:` (or first system block)
-/// and the comments above that, otherwise at the end.
-fn with_packs_list(text: &str, names: &[String]) -> String {
-    let block = packs_block(names);
-    let lines: Vec<&str> = text.lines().collect();
-    if block_range(&lines, "skip_packs").is_some() {
-        return replace_top_level(text, "skip_packs", &block);
-    }
-    let Some(mut at) = ["repos", "linux", "windows"]
-        .iter()
-        .filter_map(|key| block_range(&lines, key).map(|(start, _)| start))
-        .min()
-    else {
-        return replace_top_level(text, "packs", &block);
-    };
-    while at > 0 && lines[at - 1].starts_with('#') {
-        at -= 1;
-    }
-    let mut out: Vec<&str> = lines[..at].to_vec();
-    out.extend(block.lines());
-    out.push("");
-    out.extend(&lines[at..]);
-    let mut out = out.join("\n");
-    out.push('\n');
-    out
 }
 
 /// Where the top-level `key:` block is in `lines`: from the key's line up
@@ -1168,114 +963,6 @@ pub fn standard_repos() -> Vec<Repo> {
         Repo::new("crosire/reshade-shaders", None, None)
             .expect("the standard shader repository is a valid GitHub repository"),
     ]
-}
-
-/// Moves settings from before game files existed into them, once: the
-/// `games.json` of the first multi-game lzshade, or before that FFXIV's
-/// `repos.json` and its install record. Afterwards the games folder exists,
-/// so this doesn't run again.
-///
-/// The old files stay where they are: the copy of lzshade the add-on runs
-/// at game start may still be an older one that reads them, until the next
-/// `install` or `update` refreshes it.
-fn migrate(dir: &Path) -> Result<()> {
-    #[derive(Deserialize)]
-    struct OldGames {
-        #[serde(default)]
-        games: BTreeMap<String, OldGame>,
-    }
-    #[derive(Deserialize)]
-    struct OldGame {
-        name: String,
-        launcher: OldLauncher,
-        exe: PathBuf,
-        #[serde(default)]
-        repos: Vec<Repo>,
-    }
-    #[derive(Deserialize)]
-    #[serde(tag = "type", rename_all = "kebab-case")]
-    enum OldLauncher {
-        Xivlauncher,
-        Steam { app_id: u32 },
-    }
-    #[derive(Deserialize)]
-    struct OldRepos {
-        #[serde(default)]
-        repos: Vec<Repo>,
-    }
-    /// The only game lzshade looked after before games.json.
-    const FIRST_GAME: &str = "ffxiv";
-    let ffxiv = || template(FIRST_GAME).expect("lzshade ships FFXIV's file");
-
-    let games_json = paths::legacy_games_file()?;
-    let repos_json = paths::repos_file()?;
-    let mut files: Vec<(String, String)> = Vec::new();
-    if let Some(text) = read_if_exists(&games_json)? {
-        let old: OldGames = serde_json::from_str(&text)
-            .with_context(|| format!("parsing {}", games_json.display()))?;
-        for (id, game) in old.games {
-            let text = match game.launcher {
-                OldLauncher::Xivlauncher => {
-                    replace_top_level(ffxiv(), "repos", &repos_yaml(&game.repos))
-                }
-                OldLauncher::Steam { app_id } => {
-                    // Back then, every pack that suited the game applied.
-                    let exe_name = game
-                        .exe
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or_default();
-                    let packs = crate::packs::all()
-                        .map(|loaded| {
-                            crate::packs::suggested_from(&loaded.packs, &id, exe_name, Some(app_id))
-                        })
-                        .unwrap_or_default();
-                    new_file(
-                        &game.name,
-                        &game.exe,
-                        &Location::Steam(app_id),
-                        &packs,
-                        &game.repos,
-                        None,
-                        None,
-                    )
-                }
-            };
-            files.push((id, text));
-        }
-    } else if let Some(text) = read_if_exists(&repos_json)? {
-        let old: OldRepos = serde_json::from_str(&text)
-            .with_context(|| format!("parsing {}", repos_json.display()))?;
-        files.push((
-            FIRST_GAME.to_owned(),
-            replace_top_level(ffxiv(), "repos", &repos_yaml(&old.repos)),
-        ));
-    } else if State::load(FIRST_GAME)?.game_dir.is_some() {
-        files.push((FIRST_GAME.to_owned(), ffxiv().to_owned()));
-    }
-
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    for (id, text) in &files {
-        // The id becomes a file name, so an odd one in an old games.json is
-        // skipped rather than allowed to put a file outside the games
-        // folder. games.json itself stays, so nothing is lost.
-        if !is_valid_id(id) {
-            continue;
-        }
-        let path = dir.join(format!("{id}.yaml"));
-        GameConfig::parse(id, &path, text)
-            .with_context(|| format!("moving {id}'s settings to {}", path.display()))?;
-        fsutil::write_atomic(&path, text.as_bytes())?;
-    }
-    Ok(())
-}
-
-fn read_if_exists(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
-    }
 }
 
 /// Game ids go on the command line and into file names, so only plain ones.
@@ -1846,7 +1533,6 @@ hooks:
         let config = parse(&format!("{base}packs: [gposingway, extra]\n")).unwrap();
         assert_eq!(config.packs, ["gposingway", "extra"]);
         for (extra, why) in [
-            ("skip_packs: [gposingway]\n", "`skip_packs` is gone"),
             ("packs: [a, a]\n", "twice"),
             ("packs: ['My Pack']\n", "isn't a pack name"),
         ] {
@@ -1857,152 +1543,6 @@ hooks:
         let text = format!("{base}packs: [a]\nwindows:\n  packs: [b]\n");
         assert_eq!(parse_on(Os::Linux, &text).unwrap().packs, ["a"]);
         assert_eq!(parse_on(Os::Windows, &text).unwrap().packs, ["b"]);
-    }
-
-    #[test]
-    fn upgrades_the_old_gposingway_switch() {
-        let dir = std::env::temp_dir().join(format!("lzshade-test-upgrade-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("ffxiv.yaml");
-        let old = "name: FFXIV\nexe: game/ffxiv_dx11.exe\nlocate: {steam: 39210}\n\n\
-                   # gposingway's shaders and presets, made for FFXIV's GPose.\n\
-                   gposingway: true\n\n# Shader repos.\nrepos: []\n";
-        let upgrade = upgrade_file("ffxiv", &path, old.to_owned(), None);
-        assert!(upgrade.saved && upgrade.complete);
-        let upgraded = upgrade.text;
-        assert_eq!(
-            upgraded,
-            "name: FFXIV\nexe: game/ffxiv_dx11.exe\nlocate: {steam: 39210}\n\n\
-             # gposingway's shaders and presets, made for FFXIV's GPose.\n\
-             packs: [gposingway]\n\n# Shader repos.\nrepos: []\n"
-        );
-        assert_eq!(fs::read_to_string(&path).unwrap(), upgraded);
-        assert_eq!(parse(&upgraded).unwrap().packs, ["gposingway"]);
-
-        let off = upgrade_file("ffxiv", &path, old.replace("true", "false"), None).text;
-        assert!(parse(&off).unwrap().packs.is_empty());
-        assert!(off.contains("packs: []"), "{off}");
-        let unchanged = "name: G\n".to_owned();
-        let upgrade = upgrade_file("g", &path, unchanged.clone(), Some(&mut Some(Vec::new())));
-        assert_eq!(upgrade.text, unchanged);
-        assert!(
-            !upgrade.saved && !upgrade.complete,
-            "a file that doesn't read isn't counted as done"
-        );
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn moving_to_pack_lists_never_breaks_a_file() {
-        let dir =
-            std::env::temp_dir().join(format!("lzshade-test-packs-key-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("g.yaml");
-        let suits = crate::packs::Pack::parse(
-            "suits",
-            crate::packs::Origin::Bundled,
-            "games: {exe: [g.exe]}\ncheck: x\nfolders: [f]\n",
-        )
-        .unwrap();
-        let mut available = Some(vec![suits]);
-        let base = "name: G\nexe: g.exe\nlocate: {steam: 1}\n";
-
-        // An empty `packs:` (every pack commented out) is a list, and stays.
-        for empty in [
-            "packs:\n  # - suits\n",
-            "packs: ~\n",
-            "linux:\n  packs: []\n",
-        ] {
-            let text = format!("{base}{empty}repos: []\n");
-            fs::write(&path, &text).unwrap();
-            let upgrade = upgrade_file("g", &path, text.clone(), Some(&mut available));
-            assert!(!upgrade.saved && upgrade.complete, "{empty:?}");
-            assert_eq!(fs::read_to_string(&path).unwrap(), text);
-        }
-
-        // A layout the text edit can't handle is left as it is, to be fixed
-        // by hand, rather than saved broken.
-        let odd = format!("{base}skip_packs: [\n  other\n]\nrepos: []\n");
-        fs::write(&path, &odd).unwrap();
-        let upgrade = upgrade_file("g", &path, odd.clone(), Some(&mut available));
-        assert!(!upgrade.saved && !upgrade.complete);
-        assert_eq!(fs::read_to_string(&path).unwrap(), odd);
-
-        // Written through a symlink, which stays one.
-        #[cfg(unix)]
-        {
-            let real = dir.join("real.yaml");
-            let text = format!("{base}repos: []\n");
-            fs::write(&real, &text).unwrap();
-            let link = dir.join("link.yaml");
-            std::os::unix::fs::symlink(&real, &link).unwrap();
-            let upgrade = upgrade_file("g", &link, text, Some(&mut available));
-            assert!(upgrade.saved);
-            assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
-            assert!(
-                fs::read_to_string(&real)
-                    .unwrap()
-                    .contains("packs: [suits]")
-            );
-        }
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn lists_the_packs_a_game_was_getting() {
-        let pack = |name: &str, games: &str| {
-            crate::packs::Pack::parse(
-                name,
-                crate::packs::Origin::Bundled,
-                &format!("games: {games}\ncheck: x\nfolders: [f]\n"),
-            )
-            .unwrap()
-        };
-        let available = [
-            pack("by-exe", "{exe: [G.EXE]}"),
-            pack("by-steam", "{steam: [7]}"),
-            pack("by-id", "{id: [mine]}"),
-            pack("skipped", "{exe: [g.exe]}"),
-            pack("elsewhere", "{exe: [other.exe]}"),
-        ];
-
-        // From when packs picked their own games: it gets what matched,
-        // less what it skipped, in place of `skip_packs`.
-        let old = "name: G\nexe: bin/g.exe\nlocate: {steam: 7}\nskip_packs: [skipped]\n\n\
-                   # Shader repos.\nrepos: []\n";
-        let listed = list_packs("mine", old, &available).unwrap();
-        assert_eq!(
-            listed,
-            "name: G\nexe: bin/g.exe\nlocate: {steam: 7}\n\
-             # Shader packs this game gets, by name.\n\
-             packs: [by-exe, by-steam, by-id]\n\n\
-             # Shader repos.\nrepos: []\n"
-        );
-        assert_eq!(
-            parse_on(Os::CURRENT, &listed).unwrap().packs,
-            ["by-exe", "by-steam", "by-id"]
-        );
-
-        // Without `skip_packs`, the list goes above `repos:` and its comment.
-        let old = "name: G\nexe: g.exe\nlocate: {steam: 1}\n\n# Shader repos.\nrepos: []\n";
-        let listed = list_packs("other", old, &available).unwrap();
-        assert!(
-            listed.contains("packs: [by-exe, skipped]\n\n# Shader repos.\nrepos: []\n"),
-            "{listed}"
-        );
-
-        // FFXIV's old comment about `skip_packs` goes with it.
-        let old = format!(
-            "name: G\nexe: g.exe\nlocate: {{steam: 1}}\n\n{OLD_FFXIV_PACKS_COMMENT}repos: []\n"
-        );
-        let listed = list_packs("other", &old, &available).unwrap();
-        assert!(!listed.contains("skip_packs"), "{listed}");
-
-        // A file with a `packs` key anywhere, even an empty one, has a list.
-        assert!(has_packs_key("name: G\nlinux:\n  packs: []\n"));
-        assert!(has_packs_key("name: G\npacks:\n"));
-        assert!(!has_packs_key("name: G\nrepos: []\n"));
     }
 
     #[test]

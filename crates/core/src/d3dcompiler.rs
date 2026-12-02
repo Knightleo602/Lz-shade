@@ -22,7 +22,6 @@ use crate::game::GameInstall;
 use crate::paths;
 use crate::pe::Bitness;
 use crate::report::Reporter;
-use crate::state::State;
 use crate::wine::{self, DllKind};
 
 pub const DLL_NAME: &str = "d3dcompiler_47.dll";
@@ -212,14 +211,8 @@ pub fn fetch(bits: Bitness, reporter: &dyn Reporter) -> Result<Vec<u8>> {
 }
 
 /// Where a game's copy of Wine's DLL is saved: one per game, since each
-/// prefix has its own Wine build. A backup lzshade recorded somewhere else
-/// before, and still has, stays where it is.
+/// prefix has its own Wine build.
 fn backup_path(game: &str) -> Result<PathBuf> {
-    if let Some(recorded) = State::load(game)?.d3dcompiler_backup
-        && recorded.is_file()
-    {
-        return Ok(recorded);
-    }
     Ok(paths::backup_dir()?
         .join(game)
         .join(format!("{DLL_NAME}.wine")))

@@ -274,7 +274,9 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
 
     // The record of an earlier install only counts for the DLL it was under.
     let installed_before = installed_here && state.reshade_version.is_some();
-    let same_dll = state.reshade_dll_name().eq_ignore_ascii_case(reshade_dll);
+    let same_dll = state
+        .reshade_dll_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(reshade_dll));
     let reshade_found = reshade::installed(&game_dir, reshade_dll)?;
     // Another mod's DLL (DXVK's, say) where ReShade would go stays unless
     // asked: even moved to the backup, the game could stop working without
@@ -295,7 +297,10 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
         d3dcompiler_action(
             d3dcompiler::status(install, bits).context("checking d3dcompiler_47.dll")?,
             // lzshade records the 64-bit DLL only, the one it installs.
-            bits == Bitness::Bits64 && installed_here && !other_prefix && state.owns_d3dcompiler(),
+            bits == Bitness::Bits64
+                && installed_here
+                && !other_prefix
+                && state.d3dcompiler_installed,
         )
     } else {
         Action::Keep
@@ -400,10 +405,9 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
         installed_before && same_dll,
         options.force,
     );
-    let old_reshade_dll = if installed_before {
-        old_reshade_dll(&game_dir, state.reshade_dll_name(), reshade_dll)?
-    } else {
-        None
+    let old_reshade_dll = match state.reshade_dll_name() {
+        Some(recorded) if installed_before => old_reshade_dll(&game_dir, recorded, reshade_dll)?,
+        _ => None,
     };
 
     let packs: Vec<PackPlan> = install

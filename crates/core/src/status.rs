@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use crate::game::GameInstall;
-use crate::renderer::Renderer;
+use crate::renderer::{Bitness, Renderer};
 use crate::reshade;
 use crate::state::State;
 use crate::wine::DllKind;
@@ -89,7 +89,7 @@ pub fn collect(install: GameInstall) -> Result<Status> {
         Err(err) => (None, Some(format!("{err:#}"))),
     };
     let reshade_dll = if installed_here {
-        Some(state.reshade_dll_name().to_owned())
+        state.reshade_dll_name().map(str::to_owned)
     } else {
         renderer
             .as_ref()
@@ -98,7 +98,9 @@ pub fn collect(install: GameInstall) -> Result<Status> {
     };
     let bits = renderer
         .as_ref()
-        .map_or(state.bitness(), |renderer| renderer.bits);
+        .map(|renderer| renderer.bits)
+        .or(state.bits)
+        .unwrap_or(Bitness::Bits64);
 
     let game = if game_dir.is_dir() {
         Some(GameDirStatus {
