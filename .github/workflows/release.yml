@@ -16,7 +16,7 @@ jobs:
   release:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install mingw-w64 (for the add-on and Windows) and musl
         run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64 musl-tools
       - name: Install Rust
