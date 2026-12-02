@@ -8,9 +8,10 @@ use serde::Serialize;
 
 use crate::games::{GameConfig, Games, Hooks, IniSetting};
 use crate::packs::{self, Pack};
+use crate::renderer::{Bitness, GraphicsApi, Renderer};
 use crate::repos::Repo;
 use crate::state::State;
-use crate::{fsutil, hooks, platform, steam};
+use crate::{fsutil, hooks, platform, steam, wine};
 
 /// Where the paths of an install came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -37,6 +38,12 @@ pub struct GameInstall {
     /// presets all go here.
     pub game_dir: PathBuf,
     pub exe_name: String,
+    /// The graphics API and bitness the game's file sets, if it does. See
+    /// [`GameInstall::renderer`].
+    #[serde(skip)]
+    pub api: Option<GraphicsApi>,
+    #[serde(skip)]
+    pub bits: Option<Bitness>,
     /// The Wine prefix the game runs in. Always there on Linux, and never
     /// on Windows, where games run as they are.
     pub prefix: Option<PathBuf>,
@@ -77,11 +84,34 @@ impl GameInstall {
             .map(|prefix| prefix.join("drive_c/windows/system32"))
     }
 
-    /// Whether lzshade looks after d3dcompiler_47 for this game: its file
-    /// asks for it, and there's a Wine prefix to put it in. (Windows ships
-    /// its own.)
-    pub fn manages_d3dcompiler(&self) -> bool {
-        self.d3dcompiler && self.prefix.is_some()
+    /// Whether lzshade looks after d3dcompiler_47 for this game, which uses
+    /// `api`: its file asks for it, there's a Wine prefix to put it in
+    /// (Windows ships its own), and ReShade compiles shaders with it for
+    /// that API.
+    pub fn manages_d3dcompiler(&self, api: GraphicsApi) -> bool {
+        self.d3dcompiler && self.prefix.is_some() && api.needs_d3dcompiler()
+    }
+
+    /// The game's graphics API and bitness: what its file sets, then what
+    /// lzshade installed into this game folder before (`state` is the
+    /// game's record), then what its exe reads as.
+    pub fn renderer(&self, state: &State) -> Result<Renderer> {
+        let installed_here = state
+            .game_dir
+            .as_deref()
+            .is_some_and(|dir| fsutil::same_path(dir, &self.game_dir));
+        let installed = state.installed_renderer().filter(|_| installed_here);
+        Renderer::resolve(self.api, self.bits, installed, &self.exe())
+    }
+
+    /// The `WINEDLLOVERRIDES` entry the game needs for Wine to load
+    /// ReShade's `dll` from the game folder; `None` when it needs none, or
+    /// there's no Wine. See [`wine::reshade_override`].
+    pub fn wine_override(&self, dll: &str) -> Option<String> {
+        let prefix = self.prefix.as_deref()?;
+        // A Steam game on Linux runs under Proton.
+        let proton = self.source == Source::Steam || wine::is_proton_prefix(prefix);
+        wine::reshade_override(prefix, &self.exe_name, dll, proton)
     }
 
     /// Whether the game is running.
@@ -192,6 +222,8 @@ pub fn detect_game(config: &GameConfig, overrides: &Overrides) -> Result<GameIns
         source,
         game_dir,
         exe_name: config.exe_name().to_owned(),
+        api: config.api,
+        bits: config.bits,
         prefix,
         config_file: config.file.clone(),
         d3dcompiler: config.d3dcompiler,

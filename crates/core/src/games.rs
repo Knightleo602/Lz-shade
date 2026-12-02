@@ -17,9 +17,10 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::platform::{self, Os};
+use crate::renderer::{Bitness, GraphicsApi};
 use crate::repos::Repo;
 use crate::state::State;
 use crate::{fsutil, paths, pe};
@@ -47,6 +48,10 @@ pub struct GameConfig {
     pub name: String,
     /// The game's exe, relative to its install folder. ReShade goes next to it.
     pub exe: PathBuf,
+    /// The graphics API and bitness the file sets, if it does. What it
+    /// leaves out is read from the exe (see [`crate::renderer`]).
+    pub api: Option<GraphicsApi>,
+    pub bits: Option<Bitness>,
     pub locate: Locate,
     /// Whether to put the native d3dcompiler_47.dll into the Wine prefix.
     pub d3dcompiler: bool,
@@ -164,6 +169,8 @@ impl GameConfig {
 struct RawConfig {
     name: Option<String>,
     exe: Option<PathBuf>,
+    api: Option<GraphicsApi>,
+    bits: Option<Bitness>,
     locate: Option<Locate>,
     d3dcompiler: Option<bool>,
     packs: Option<Vec<String>>,
@@ -270,6 +277,8 @@ impl RawConfig {
         RawConfig {
             name: over.name.or(self.name),
             exe: over.exe.or(self.exe),
+            api: over.api.or(self.api),
+            bits: over.bits.or(self.bits),
             locate: overlay(self.locate, over.locate, Locate::overlaid),
             d3dcompiler: over.d3dcompiler.or(self.d3dcompiler),
             packs: over.packs.or(self.packs),
@@ -372,6 +381,8 @@ impl RawConfig {
             file: file.to_path_buf(),
             name,
             exe,
+            api: self.api,
+            bits: self.bits,
             locate,
             d3dcompiler: self.d3dcompiler.unwrap_or(true),
             packs,
@@ -896,7 +907,13 @@ pub fn yaml_str(value: &str) -> String {
 const MORE_SETTINGS: &str = "\
 # More that can go in a game's file (see lzshade's README):
 #
-# d3dcompiler: false    # leave the prefix's d3dcompiler_47.dll alone (Linux)
+# api: d3d9             # the graphics API: dxgi (Direct3D 10-12), d3d9, opengl
+#                       # or vulkan (default: what it was installed for, or
+#                       # else what the exe imports)
+# bits: 32              # 32 or 64 (default: the same way)
+#
+# d3dcompiler: false    # Linux only: leave the Wine prefix's d3dcompiler_47.dll
+#                       # alone
 #
 # reshade_ini:          # ReShade.ini settings, filled in when missing
 #   GENERAL:
@@ -972,13 +989,16 @@ impl Location {
 /// The file for a game lzshade has no ready-made file for, found at
 /// `location`, getting `packs` and `repos`. A Steam game is found through
 /// Steam on every system; a folder only means something on this one, so it
-/// goes in this system's block.
+/// goes in this system's block. `api` and `bits` are written only when
+/// given, so that otherwise lzshade reads them from the exe.
 pub fn new_file(
     name: &str,
     exe: &Path,
     location: &Location,
     packs: &[String],
     repos: &[Repo],
+    api: Option<GraphicsApi>,
+    bits: Option<Bitness>,
 ) -> String {
     let exe = exe.to_string_lossy().replace('\\', "/");
     let mut text = format!(
@@ -989,13 +1009,25 @@ pub fn new_file(
          \n\
          name: {}\n\
          \n\
-         # The game's exe, relative to its folder. ReShade goes next to it, as\n\
-         # dxgi.dll.\n\
+         # The game's exe, relative to its folder. ReShade goes next to it.\n\
          exe: {}\n\
          \n",
         yaml_str(name),
         yaml_str(&exe),
     );
+    if api.is_some() || bits.is_some() {
+        text.push_str(
+            "# Its graphics API and whether it's 32 or 64-bit, which lzshade would\n\
+             # otherwise read from the exe.\n",
+        );
+        if let Some(api) = api {
+            text.push_str(&format!("api: {}\n", api.key()));
+        }
+        if let Some(bits) = bits {
+            text.push_str(&format!("bits: {}\n", u32::from(bits)));
+        }
+        text.push('\n');
+    }
     if let Location::Steam(_) = location {
         for line in location.locate_lines(0) {
             text.push_str(&line);
@@ -1205,6 +1237,8 @@ fn migrate(dir: &Path) -> Result<()> {
                         &Location::Steam(app_id),
                         &packs,
                         &game.repos,
+                        None,
+                        None,
                     )
                 }
             };
@@ -1254,58 +1288,32 @@ pub fn is_valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
 }
 
-/// Which graphics API an exe uses, going by the DLLs it imports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum GraphicsApi {
-    /// Direct3D 10, 11 or 12, which ReShade hooks as `dxgi.dll`.
-    Dxgi,
-    D3d9,
-    OpenGl,
-    Vulkan,
-    /// None of them: the game loads its renderer some other way.
-    Unknown,
-}
-
-impl GraphicsApi {
-    pub fn of(imports: &[String]) -> Self {
-        let has = |names: &[&str]| imports.iter().any(|dll| names.contains(&dll.as_str()));
-        if has(&[
-            "dxgi.dll",
-            "d3d11.dll",
-            "d3d12.dll",
-            "d3d10.dll",
-            "d3d10_1.dll",
-        ]) {
-            GraphicsApi::Dxgi
-        } else if has(&["d3d9.dll"]) {
-            GraphicsApi::D3d9
-        } else if has(&["vulkan-1.dll"]) {
-            GraphicsApi::Vulkan
-        } else if has(&["opengl32.dll"]) {
-            GraphicsApi::OpenGl
-        } else {
-            GraphicsApi::Unknown
-        }
-    }
-
-    pub fn describe(self) -> &'static str {
-        match self {
-            GraphicsApi::Dxgi => "Direct3D 10/11/12",
-            GraphicsApi::D3d9 => "Direct3D 9",
-            GraphicsApi::OpenGl => "OpenGL",
-            GraphicsApi::Vulkan => "Vulkan",
-            GraphicsApi::Unknown => "unknown",
-        }
-    }
-}
-
 /// An exe found in a game's folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExeCandidate {
     /// Relative to the install folder.
     pub path: PathBuf,
+    /// The graphics API it imports.
     pub api: GraphicsApi,
+    pub bits: Bitness,
+}
+
+impl ExeCandidate {
+    /// Reads the exe at `full`, `relative` to the install folder. `None`
+    /// when it isn't a Windows program.
+    fn read(full: &Path, relative: &Path) -> Option<Self> {
+        let imports = pe::imports(full).ok()?;
+        Some(ExeCandidate {
+            path: relative.to_path_buf(),
+            api: GraphicsApi::of(&imports),
+            bits: pe::bitness(full).ok()?,
+        })
+    }
+
+    /// Whether lzshade can install ReShade for the API it imports.
+    fn is_supported(&self) -> bool {
+        self.api.reshade_dll().is_some()
+    }
 }
 
 /// How deep under the install folder to look for the exe. Unreal Engine
@@ -1334,7 +1342,7 @@ fn is_helper_exe(name: &str) -> bool {
 }
 
 /// Every exe under the install folder that could be the game, with the
-/// graphics API it imports.
+/// graphics API it imports and its bitness.
 pub fn exe_candidates(install_dir: &Path) -> Vec<ExeCandidate> {
     let mut found = Vec::new();
     let mut dirs = vec![(install_dir.to_path_buf(), 0)];
@@ -1360,16 +1368,10 @@ pub fn exe_candidates(install_dir: &Path) -> Vec<ExeCandidate> {
             {
                 continue;
             }
-            let Ok(imports) = pe::imports(&path) else {
-                continue;
-            };
             let Ok(relative) = path.strip_prefix(install_dir) else {
                 continue;
             };
-            found.push(ExeCandidate {
-                path: relative.to_path_buf(),
-                api: GraphicsApi::of(&imports),
-            });
+            found.extend(ExeCandidate::read(&path, relative));
         }
     }
     found.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1377,21 +1379,28 @@ pub fn exe_candidates(install_dir: &Path) -> Vec<ExeCandidate> {
 }
 
 /// Picks the game's exe in its install folder: the one that imports
-/// Direct3D 10–12, if exactly one does.
-pub fn find_exe(install_dir: &Path) -> Result<PathBuf> {
+/// Direct3D 10–12, if exactly one does, or else the one that imports another
+/// graphics API lzshade installs ReShade for (Direct3D 9 or OpenGL), if
+/// exactly one does. Launchers and tools next to a game often use those.
+pub fn find_exe(install_dir: &Path) -> Result<ExeCandidate> {
     let candidates = exe_candidates(install_dir);
-    let dxgi: Vec<&ExeCandidate> = candidates
+    let supported: Vec<&ExeCandidate> =
+        candidates.iter().filter(|exe| exe.is_supported()).collect();
+    let dxgi: Vec<&ExeCandidate> = supported
         .iter()
+        .copied()
         .filter(|exe| exe.api == GraphicsApi::Dxgi)
         .collect();
-    match dxgi.as_slice() {
-        [exe] => Ok(exe.path.clone()),
+    let picks = if dxgi.len() == 1 { dxgi } else { supported };
+    match picks.as_slice() {
+        [exe] => Ok((*exe).clone()),
         [] if candidates.is_empty() => bail!(
             "found no .exe in {}; pass --exe with the game's exe",
             install_dir.display()
         ),
         [] => bail!(
-            "none of the exes in {} use Direct3D 10–12 directly:\n{}\npass --exe with the game's exe",
+            "none of the exes in {} use Direct3D 9–12 or OpenGL directly:\n{}\npass --exe \
+             with the game's exe, and --api if it loads its graphics API some other way",
             install_dir.display(),
             list(&candidates)
         ),
@@ -1406,15 +1415,24 @@ pub fn find_exe(install_dir: &Path) -> Result<PathBuf> {
 fn list(candidates: &[ExeCandidate]) -> String {
     candidates
         .iter()
-        .map(|exe| format!("  {} ({})", exe.path.display(), exe.api.describe()))
+        .map(|exe| {
+            format!(
+                "  {} ({}, {})",
+                exe.path.display(),
+                exe.api.describe(),
+                exe.bits.describe()
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// Checks an exe given with `--exe`: that it's there, inside the install
-/// folder, and not a graphics API lzshade can't install ReShade for.
-/// Returns the path relative to the install folder and its API.
-pub fn check_exe(install_dir: &Path, exe: &Path) -> Result<(PathBuf, GraphicsApi)> {
+/// Checks an exe given with `--exe` or a ready-made file: that it's there,
+/// inside the install folder, and a Windows program. Returns it relative to
+/// the install folder, with the graphics API it imports and its bitness;
+/// whether lzshade supports that API is the caller's to check, since the
+/// user can say the game uses another.
+pub fn check_exe(install_dir: &Path, exe: &Path) -> Result<ExeCandidate> {
     let full = if exe.is_absolute() {
         exe.to_path_buf()
     } else {
@@ -1437,20 +1455,8 @@ pub fn check_exe(install_dir: &Path, exe: &Path) -> Result<(PathBuf, GraphicsApi
                 install_dir.display()
             )
         })?;
-    let imports = pe::imports(&full)
-        .with_context(|| format!("{} isn't a Windows program", full.display()))?;
-    let api = GraphicsApi::of(&imports);
-    if matches!(
-        api,
-        GraphicsApi::D3d9 | GraphicsApi::OpenGl | GraphicsApi::Vulkan
-    ) {
-        bail!(
-            "{} uses {}; lzshade only installs ReShade for Direct3D 10, 11 and 12 games so far",
-            relative.display(),
-            api.describe()
-        );
-    }
-    Ok((relative, api))
+    ExeCandidate::read(&full, &relative)
+        .with_context(|| format!("{} isn't a Windows program", full.display()))
 }
 
 #[cfg(test)]
@@ -1597,6 +1603,103 @@ windows:
         assert!(config.repos_in_os_block);
         let err = format!("{:#}", set_repos(&config, &[]).unwrap_err());
         assert!(err.contains("block"), "{err}");
+    }
+
+    #[test]
+    fn api_and_bits_merge_with_systems_blocks() {
+        let base = "name: G\nexe: g.exe\nlocate: {steam: 1}\n";
+        let plain = parse(base).unwrap();
+        assert_eq!((plain.api, plain.bits), (None, None));
+
+        let text =
+            format!("{base}api: d3d9\nlinux:\n  bits: 32\nwindows:\n  api: opengl\n  bits: 64\n");
+        let linux = parse_on(Os::Linux, &text).unwrap();
+        assert_eq!(
+            (linux.api, linux.bits),
+            (Some(GraphicsApi::D3d9), Some(Bitness::Bits32))
+        );
+        let windows = parse_on(Os::Windows, &text).unwrap();
+        assert_eq!(
+            (windows.api, windows.bits),
+            (Some(GraphicsApi::OpenGl), Some(Bitness::Bits64))
+        );
+
+        for (extra, why) in [
+            ("api: d3d11\n", "d3d11"),
+            ("api: unknown\n", "unknown"),
+            ("bits: 16\n", "32 or 64"),
+            ("linux:\n  bits: 128\n", "32 or 64"),
+        ] {
+            let err = format!("{:#}", parse(&format!("{base}{extra}")).unwrap_err());
+            assert!(err.contains(why), "{extra:?} gave {err}");
+        }
+    }
+
+    #[test]
+    fn new_files_write_api_and_bits_only_when_given() {
+        let steam = Location::Steam(1);
+        let detected = new_file("G", Path::new("g.exe"), &steam, &[], &[], None, None);
+        assert!(!detected.contains("\napi:"), "{detected}");
+        let config = parse(&detected).unwrap();
+        assert_eq!((config.api, config.bits), (None, None));
+
+        let given = new_file(
+            "G",
+            Path::new("g.exe"),
+            &steam,
+            &[],
+            &[],
+            Some(GraphicsApi::OpenGl),
+            Some(Bitness::Bits32),
+        );
+        assert!(given.contains("\napi: opengl\nbits: 32\n"), "{given}");
+        let config = parse(&given).unwrap();
+        assert_eq!(
+            (config.api, config.bits),
+            (Some(GraphicsApi::OpenGl), Some(Bitness::Bits32))
+        );
+    }
+
+    #[test]
+    fn picks_the_exe_of_any_api_reshade_supports() {
+        use crate::pe::tests::fake_exe;
+        let root = std::env::temp_dir().join(format!("lzshade-test-pick-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let write = |path: &str, bits, imports: &[&str]| {
+            fs::write(root.join(path), fake_exe(bits, imports, &[])).unwrap()
+        };
+        write(
+            "bin/Game.exe",
+            Bitness::Bits32,
+            &["kernel32.dll", "d3d9.dll"],
+        );
+        write("tool.exe", Bitness::Bits64, &["kernel32.dll"]);
+        let found = find_exe(&root).unwrap();
+        assert_eq!(found.path, Path::new("bin/Game.exe"));
+        assert_eq!(
+            (found.api, found.bits),
+            (GraphicsApi::D3d9, Bitness::Bits32)
+        );
+
+        // Next to a Direct3D 10–12 exe, one using Direct3D 9 or OpenGL is
+        // taken for a launcher or tool.
+        write("Viewer.exe", Bitness::Bits64, &["opengl32.dll"]);
+        write("bin/Game.exe", Bitness::Bits64, &["d3d11.dll"]);
+        assert_eq!(find_exe(&root).unwrap().path, Path::new("bin/Game.exe"));
+        // Without one, two others are too many to choose from.
+        write("bin/Game.exe", Bitness::Bits32, &["d3d9.dll"]);
+        let err = format!("{:#}", find_exe(&root).unwrap_err());
+        assert!(err.contains("more than one exe"), "{err}");
+        fs::remove_file(root.join("Viewer.exe")).unwrap();
+
+        // A Vulkan exe isn't one lzshade can install for, so it's no pick.
+        write("bin/Game.exe", Bitness::Bits64, &["vulkan-1.dll"]);
+        let err = format!("{:#}", find_exe(&root).unwrap_err());
+        assert!(err.contains("Game.exe (Vulkan, 64-bit)"), "{err}");
+        let checked = check_exe(&root, Path::new("bin/Game.exe")).unwrap();
+        assert_eq!(checked.api, GraphicsApi::Vulkan);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -1978,7 +2081,7 @@ hooks:
             install_dir: "/games/g".into(),
             prefix: Some("/games/pfx".into()),
         };
-        let text = new_file("G", Path::new("bin/g.exe"), &folder, &[], &[]);
+        let text = new_file("G", Path::new("bin/g.exe"), &folder, &[], &[], None, None);
         let here = parse_on(Os::CURRENT, &text).unwrap();
         assert_eq!(
             here.locate.install_dir.as_deref(),
@@ -2025,6 +2128,8 @@ hooks:
             &Location::Steam(881020),
             &["some-pack".to_owned()],
             &standard_repos(),
+            None,
+            None,
         );
         let config = parse(&text).unwrap();
         assert_eq!(config.name, "Granblue Fantasy: Relink");
@@ -2084,19 +2189,6 @@ hooks:
         assert_eq!(yaml_str("yes"), "\"yes\"");
         assert_eq!(yaml_str("1.5"), "\"1.5\"");
         assert_eq!(yaml_str("#x"), "\"#x\"");
-    }
-
-    #[test]
-    fn tells_graphics_apis_apart() {
-        let api = |dlls: &[&str]| {
-            GraphicsApi::of(&dlls.iter().map(|d| d.to_string()).collect::<Vec<_>>())
-        };
-        assert_eq!(api(&["kernel32.dll", "d3d11.dll"]), GraphicsApi::Dxgi);
-        assert_eq!(api(&["d3d12.dll", "vulkan-1.dll"]), GraphicsApi::Dxgi);
-        assert_eq!(api(&["d3d9.dll"]), GraphicsApi::D3d9);
-        assert_eq!(api(&["opengl32.dll"]), GraphicsApi::OpenGl);
-        assert_eq!(api(&["vulkan-1.dll", "opengl32.dll"]), GraphicsApi::Vulkan);
-        assert_eq!(api(&["kernel32.dll"]), GraphicsApi::Unknown);
     }
 
     #[test]

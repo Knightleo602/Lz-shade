@@ -13,17 +13,17 @@ use crate::backups::{self, Backup};
 use crate::d3dcompiler::{self, Removal};
 use crate::game::GameInstall;
 use crate::hooks::{self, Hook};
+use crate::packs::Pack;
 use crate::report::Reporter;
 use crate::reshade::{self, Installed};
 use crate::state::State;
 use crate::{addon, fsutil, paths, platform, repos};
 
-/// ReShade's files in the game folder, including ones ReShade writes itself.
+/// ReShade's files in the game folder, including ones ReShade writes itself,
+/// after its DLL (under the name lzshade recorded) and lzshade's add-ons.
 /// The game's packs' folders are added to these. Screenshots are
 /// deliberately not here.
-const GAME_FILES: [&str; 6] = [
-    reshade::DLL_NAME,
-    addon::FILE_NAME,
+const GAME_FILES: [&str; 4] = [
     repos::DIR,
     "ReShade.ini",
     "ReShadePreset.ini",
@@ -45,8 +45,9 @@ pub struct Plan {
     pub installed_here: bool,
     /// Files and folders to take out of the game folder.
     pub game_files: Vec<PathBuf>,
-    /// The game folder has a `dxgi.dll` that isn't ReShade; it's left alone.
-    pub foreign_dxgi: bool,
+    /// The game folder has a DLL under ReShade's recorded name (like
+    /// `dxgi.dll`) that isn't ReShade; it's left alone.
+    pub foreign_dll: Option<String>,
     /// Extra files and folders deleted by a purge.
     pub purge_dirs: Vec<PathBuf>,
     /// Folders a purge would delete but keeps, since they hold files lzshade
@@ -73,38 +74,13 @@ pub fn plan(install: &GameInstall, options: &Options) -> Result<Plan> {
         .as_deref()
         .is_some_and(|dir| fsutil::same_path(dir, &game_dir));
 
-    let mut game_files = Vec::new();
-    let mut foreign_dxgi = false;
     // Without a record of installing here, these could be someone else's
     // ReShade setup, so they're only touched after an lzshade install.
-    if installed_here {
-        let mut names: Vec<&str> = GAME_FILES.to_vec();
-        for pack in &install.packs {
-            for name in pack.folders.iter().chain(&pack.if_missing) {
-                if !names.contains(&name.as_str()) {
-                    names.push(name);
-                }
-            }
-        }
-        for name in names {
-            let path = game_dir.join(name);
-            if path.symlink_metadata().is_err() {
-                continue;
-            }
-            if name == reshade::DLL_NAME
-                && !matches!(reshade::installed(&game_dir)?, Installed::Reshade { .. })
-            {
-                foreign_dxgi = true;
-                continue;
-            }
-            game_files.push(path);
-        }
-        // Left behind only by an update that was cut short.
-        let staging = game_dir.join(fsutil::STAGING_DIR);
-        if staging.symlink_metadata().is_ok() {
-            game_files.push(staging);
-        }
-    }
+    let (game_files, foreign_dll) = if installed_here {
+        game_files(&game_dir, &state, &install.packs)?
+    } else {
+        (Vec::new(), None)
+    };
 
     let other_games: Vec<String> = State::all()?
         .into_keys()
@@ -138,12 +114,59 @@ pub fn plan(install: &GameInstall, options: &Options) -> Result<Plan> {
     Ok(Plan {
         installed_here,
         game_files,
-        foreign_dxgi,
+        foreign_dll,
         purge_dirs,
         kept_dirs,
         data_dir,
         other_games,
     })
+}
+
+/// What an uninstall takes out of `game_dir` for a game whose install
+/// record is `state` and which gets `packs`: ReShade's DLL under the name
+/// it was installed as, either of lzshade's add-ons, ReShade's own files and
+/// the packs' folders and files. Also says when the DLL under ReShade's
+/// name isn't ReShade, which is left alone.
+fn game_files(
+    game_dir: &Path,
+    state: &State,
+    packs: &[Pack],
+) -> Result<(Vec<PathBuf>, Option<String>)> {
+    let reshade_dll = state.reshade_dll_name();
+    let mut names: Vec<&str> = vec![reshade_dll];
+    names.extend(addon::FILE_NAMES);
+    names.extend(GAME_FILES);
+    for pack in packs {
+        for name in pack.folders.iter().chain(&pack.if_missing) {
+            if !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    let mut foreign_dll = None;
+    for name in names {
+        let path = game_dir.join(name);
+        if path.symlink_metadata().is_err() {
+            continue;
+        }
+        if name == reshade_dll
+            && !matches!(
+                reshade::installed(game_dir, reshade_dll)?,
+                Installed::Reshade { .. }
+            )
+        {
+            foreign_dll = Some(reshade_dll.to_owned());
+            continue;
+        }
+        files.push(path);
+    }
+    // Left behind only by an update that was cut short.
+    let staging = game_dir.join(fsutil::STAGING_DIR);
+    if staging.symlink_metadata().is_ok() {
+        files.push(staging);
+    }
+    Ok((files, foreign_dll))
 }
 
 /// Whether one of [`paths::DATA_ENTRIES`] holds only what lzshade puts
@@ -301,7 +324,60 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+    use crate::pe::Bitness;
+    use crate::pe::tests::fake_dll;
+
+    fn names(files: &[PathBuf]) -> Vec<String> {
+        files
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn takes_out_the_dll_it_recorded_and_leaves_others() {
+        let game =
+            std::env::temp_dir().join(format!("lzshade-test-uninstall-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&game);
+        fs::create_dir_all(&game).unwrap();
+        let reshade = fake_dll("ReShade", "6.8.0", Bitness::Bits32);
+        fs::write(game.join("d3d9.dll"), &reshade).unwrap();
+        // DXVK's, say: not ReShade, and not the name lzshade recorded.
+        fs::write(
+            game.join("dxgi.dll"),
+            fake_dll("DXVK", "2.6", Bitness::Bits32),
+        )
+        .unwrap();
+        fs::write(game.join("lzshade.addon32"), "add-on").unwrap();
+        fs::write(game.join("ReShade.ini"), "").unwrap();
+
+        let d3d9 = State {
+            reshade_version: Some("6.8.0".into()),
+            reshade_dll: Some("d3d9.dll".into()),
+            bits: Some(Bitness::Bits32),
+            ..State::default()
+        };
+        let (files, foreign) = game_files(&game, &d3d9, &[]).unwrap();
+        assert_eq!(
+            names(&files),
+            ["d3d9.dll", "lzshade.addon32", "ReShade.ini"]
+        );
+        assert_eq!(foreign, None);
+
+        // A record from before lzshade knew other APIs means dxgi.dll, and
+        // a dxgi.dll that isn't ReShade stays.
+        let old = State {
+            reshade_version: Some("6.8.0".into()),
+            ..State::default()
+        };
+        let (files, foreign) = game_files(&game, &old, &[]).unwrap();
+        assert_eq!(names(&files), ["lzshade.addon32", "ReShade.ini"]);
+        assert_eq!(foreign.as_deref(), Some("dxgi.dll"));
+        fs::remove_dir_all(&game).unwrap();
+    }
 
     #[test]
     fn a_purge_only_takes_folders_holding_nothing_but_lzshades_files() {

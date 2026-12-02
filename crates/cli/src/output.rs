@@ -5,6 +5,7 @@ use std::io::{self, IsTerminal, Write};
 
 use anyhow::{Result, bail};
 use lzshade_core::games::Games;
+use lzshade_core::renderer::{Origin, Renderer};
 use lzshade_core::report::{Reporter, Unit};
 
 /// Prints steps to stdout and a single redrawn progress line to stderr.
@@ -71,6 +72,64 @@ impl Reporter for TermReporter {
 /// One `label  value` line of a report.
 pub fn row(label: &str, value: &str) {
     println!("  {label:<16}{value}");
+}
+
+/// A game's graphics API and bitness, and where each came from.
+pub fn describe_renderer(renderer: &Renderer) -> String {
+    let api = renderer.api.describe();
+    let bits = renderer.bits.describe();
+    if renderer.api_from == renderer.bits_from {
+        format!("{api}, {bits} ({})", renderer.api_from.describe())
+    } else {
+        format!(
+            "{api} ({}), {bits} ({})",
+            renderer.api_from.describe(),
+            renderer.bits_from.describe()
+        )
+    }
+}
+
+/// What a report adds about a game's API and bitness: a guess lzshade
+/// made, or an install that no longer matches the exe.
+pub fn renderer_notes(renderer: &Renderer) -> Vec<String> {
+    let mut notes = Vec::new();
+    if renderer.api_from == Origin::Assumed {
+        notes.push(
+            "the exe imports no graphics API, so lzshade goes with Direct3D 10–12 (dxgi.dll); \
+             set `api:` in the game's file if the game uses another"
+                .to_owned(),
+        );
+    }
+    if let Some(settings) = renderer.exe_disagrees() {
+        notes.push(format!(
+            "ReShade stays as it was installed, though the exe now reads otherwise; set \
+             {settings} in the game's file to switch"
+        ));
+    }
+    notes
+}
+
+/// The rows saying which `WINEDLLOVERRIDES` entry a game needs for Wine to
+/// load ReShade's `dll`, and where it goes: Steam's launch options for a
+/// Steam game, or else the environment of whatever starts it.
+pub fn wine_override_rows(entry: &str, dll: &str, steam: bool) {
+    row(
+        "launch option",
+        &format!("Wine needs WINEDLLOVERRIDES=\"{entry}\" to load ReShade's {dll}"),
+    );
+    if steam {
+        row(
+            "",
+            &format!(
+                "Steam: set the game's launch options to WINEDLLOVERRIDES=\"{entry}\" %command%"
+            ),
+        );
+    } else {
+        row(
+            "",
+            "set it in the environment of whatever starts the game (its launcher's settings)",
+        );
+    }
 }
 
 pub fn present(found: bool) -> &'static str {

@@ -369,6 +369,8 @@ mod tests {
             source: Source::Manual,
             game_dir: PathBuf::from("/nonexistent"),
             exe_name: "test.exe".into(),
+            api: None,
+            bits: None,
             prefix: None,
             config_file: PathBuf::from("test.yaml"),
             d3dcompiler: false,

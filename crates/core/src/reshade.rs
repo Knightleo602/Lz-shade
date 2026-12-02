@@ -1,4 +1,8 @@
 //! ReShade itself: finding the latest add-on build and spotting an existing install.
+//!
+//! ReShade comes as one DLL per bitness, `ReShade32.dll` and `ReShade64.dll`,
+//! and goes into the game folder under the name of the system DLL it stands
+//! in for (see [`GraphicsApi::reshade_dll`](crate::renderer::GraphicsApi::reshade_dll)).
 
 use std::fs;
 use std::io;
@@ -7,14 +11,13 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::pe::{self, Bitness};
 use crate::report::Reporter;
 use crate::state::State;
-use crate::{archive, download, fsutil, paths, pe};
+use crate::{archive, download, fsutil, paths};
 
 pub const RESHADE_URL: &str = "https://reshade.me";
 
-/// The file name ReShade takes in the game folder, so it loads ahead of DXVK's dxgi.
-pub const DLL_NAME: &str = "dxgi.dll";
 /// ReShade's settings file, next to its DLL.
 pub const INI_NAME: &str = "ReShade.ini";
 
@@ -30,26 +33,42 @@ pub fn fetch_latest_version() -> Result<String> {
         .context("couldn't find the add-on build's download link on reshade.me")
 }
 
-/// The 64-bit ReShade DLL for `version`, from lzshade's cache or reshade.me.
+/// ReShade's own name for its build for `bits`: the DLL's name in the
+/// installer, and the start of its name in lzshade's cache.
+fn build_name(bits: Bitness) -> &'static str {
+    match bits {
+        Bitness::Bits32 => "ReShade32",
+        Bitness::Bits64 => "ReShade64",
+    }
+}
+
+/// The ReShade DLL for `version` and `bits`, from lzshade's cache or
+/// reshade.me.
 ///
-/// The installer is a .NET program with a zip of the DLLs appended, so the
-/// DLL comes out with a zip reader and nothing has to run under Wine.
-pub fn fetch_dll(version: &str, reporter: &dyn Reporter) -> Result<Vec<u8>> {
-    if let Some(bytes) = cached_dll(version)? {
+/// The installer is a .NET program with a zip of the DLLs appended (both
+/// bitnesses, as `ReShade32.dll` and `ReShade64.dll`), so the DLL comes out
+/// with a zip reader and nothing has to run under Wine.
+pub fn fetch_dll(version: &str, bits: Bitness, reporter: &dyn Reporter) -> Result<Vec<u8>> {
+    if let Some(bytes) = cached_dll(version, bits)? {
         return Ok(bytes);
     }
     let cache = paths::cache_dir()?;
-    let cached = cached_dll_path(version)?;
+    let cached = cached_dll_path(version, bits)?;
 
     reporter.step(&format!(
         "Downloading ReShade {version} with add-on support"
     ));
     let installer = cache.join(format!("ReShade_Setup_{version}_Addon.exe"));
     download::download_file(&addon_installer_url(version), &installer, reporter)?;
-    let bytes = archive::read_entry(&installer, "ReShade64.dll")?;
-    match dll_version(&bytes) {
-        Some(found) if found == version => {}
-        found => bail!(
+    let entry = format!("{}.dll", build_name(bits));
+    let bytes = archive::read_entry(&installer, &entry)?;
+    match (dll_version(&bytes), pe::bitness_of(&bytes)) {
+        (Some(found), Some(found_bits)) if found == version && found_bits == bits => {}
+        (Some(found), _) if found == version => bail!(
+            "{entry} in the ReShade {version} installer isn't a {} DLL",
+            bits.describe()
+        ),
+        (found, _) => bail!(
             "the ReShade {version} installer contained {}",
             found.map_or("something that isn't ReShade".to_owned(), |v| format!(
                 "ReShade {v}"
@@ -62,8 +81,9 @@ pub fn fetch_dll(version: &str, reporter: &dyn Reporter) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Deletes cached ReShade DLLs other than `keep`, except versions some
-/// game's install record still names (a pinned one, say).
+/// Deletes cached ReShade DLLs of either bitness other than version `keep`,
+/// except versions some game's install record still names (a pinned one,
+/// say).
 fn prune_cache(keep: &str) -> Result<()> {
     let in_use: Vec<String> = State::all()?
         .into_values()
@@ -86,34 +106,46 @@ fn prune_cache(keep: &str) -> Result<()> {
     Ok(())
 }
 
-/// The version in a cached DLL's name, `ReShade64-<version>-Addon.dll`.
+/// The version in a cached DLL's name, `ReShade64-<version>-Addon.dll` or
+/// `ReShade32-<version>-Addon.dll`.
 fn cached_version(file_name: &str) -> Option<&str> {
-    file_name
-        .strip_prefix("ReShade64-")?
+    [Bitness::Bits32, Bitness::Bits64]
+        .into_iter()
+        .find_map(|bits| file_name.strip_prefix(build_name(bits))?.strip_prefix('-'))?
         .strip_suffix("-Addon.dll")
         .filter(|version| is_version(version))
 }
 
-/// Whether [`fetch_dll`] would find `version` without downloading.
-pub fn is_cached(version: &str) -> bool {
-    matches!(cached_dll(version), Ok(Some(_)))
+/// Whether [`fetch_dll`] would find `version` for `bits` without downloading.
+pub fn is_cached(version: &str, bits: Bitness) -> bool {
+    matches!(cached_dll(version, bits), Ok(Some(_)))
 }
 
-fn cached_dll(version: &str) -> Result<Option<Vec<u8>>> {
-    let bytes = fs::read(cached_dll_path(version)?).ok();
-    Ok(bytes.filter(|bytes| dll_version(bytes).as_deref() == Some(version)))
+/// The cached DLL, if it's ReShade `version` and not a DLL of the other
+/// bitness. (Stand-ins in tests may have no PE headers to tell by.)
+fn cached_dll(version: &str, bits: Bitness) -> Result<Option<Vec<u8>>> {
+    let bytes = fs::read(cached_dll_path(version, bits)?).ok();
+    Ok(bytes.filter(|bytes| {
+        dll_version(bytes).as_deref() == Some(version)
+            && pe::bitness_of(bytes).is_none_or(|found| found == bits)
+    }))
 }
 
-fn cached_dll_path(version: &str) -> Result<std::path::PathBuf> {
+fn cached_dll_path(version: &str, bits: Bitness) -> Result<std::path::PathBuf> {
     if !is_version(version) {
         bail!("{version:?} isn't a ReShade version number");
     }
-    Ok(paths::cache_dir()?.join(format!("ReShade64-{version}-Addon.dll")))
+    Ok(paths::cache_dir()?.join(cached_dll_name(version, bits)))
 }
 
-/// Puts the ReShade DLL into the game folder as `dxgi.dll`.
-pub fn install_dll(game_dir: &Path, bytes: &[u8]) -> Result<()> {
-    fsutil::write_atomic(&game_dir.join(DLL_NAME), bytes)
+/// A cached DLL's name, which [`cached_version`] reads back.
+fn cached_dll_name(version: &str, bits: Bitness) -> String {
+    format!("{}-{version}-Addon.dll", build_name(bits))
+}
+
+/// Puts the ReShade DLL into the game folder as `name`.
+pub fn install_dll(game_dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    fsutil::write_atomic(&game_dir.join(name), bytes)
 }
 
 /// Describes ReShade's menu key from a ReShade.ini, e.g. `KeyOverlay=113,0,1,0`
@@ -304,20 +336,23 @@ pub fn is_older(a: &str, b: &str) -> bool {
     false
 }
 
-/// What sits at `game/dxgi.dll`.
+/// What sits in the game folder under ReShade's DLL name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
 pub enum Installed {
     Missing,
-    /// A `dxgi.dll` that isn't ReShade.
+    /// A DLL that isn't ReShade, like DXVK's or the game's own.
     Other,
     Reshade {
         version: Option<String>,
+        /// `None` when its headers can't be read.
+        bits: Option<Bitness>,
     },
 }
 
-pub fn installed(game_dir: &Path) -> Result<Installed> {
-    let path = game_dir.join(DLL_NAME);
+/// What's at `name` (ReShade's DLL name, like `dxgi.dll`) in the game folder.
+pub fn installed(game_dir: &Path, name: &str) -> Result<Installed> {
+    let path = game_dir.join(name);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Installed::Missing),
@@ -329,7 +364,8 @@ pub fn installed(game_dir: &Path) -> Result<Installed> {
         return Ok(Installed::Other);
     }
     let version = pe::version_string(&bytes, "ProductVersion").filter(|v| is_version(v));
-    Ok(Installed::Reshade { version })
+    let bits = pe::bitness_of(&bytes);
+    Ok(Installed::Reshade { version, bits })
 }
 
 #[cfg(test)]
@@ -374,9 +410,66 @@ mod tests {
     }
 
     #[test]
+    fn names_each_bitness_apart() {
+        assert_eq!(
+            format!("{}.dll", build_name(Bitness::Bits32)),
+            "ReShade32.dll"
+        );
+        assert_eq!(
+            format!("{}.dll", build_name(Bitness::Bits64)),
+            "ReShade64.dll"
+        );
+        assert_eq!(
+            cached_dll_name("6.8.0", Bitness::Bits32),
+            "ReShade32-6.8.0-Addon.dll"
+        );
+        assert_eq!(
+            cached_dll_name("6.8.0", Bitness::Bits64),
+            "ReShade64-6.8.0-Addon.dll"
+        );
+        for bits in [Bitness::Bits32, Bitness::Bits64] {
+            assert_eq!(
+                cached_version(&cached_dll_name("6.10.1", bits)),
+                Some("6.10.1")
+            );
+        }
+    }
+
+    #[test]
+    fn tells_reshade_and_its_bitness_from_other_dlls() {
+        use crate::pe::tests::fake_dll;
+        let dir =
+            std::env::temp_dir().join(format!("lzshade-test-installed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(installed(&dir, "d3d9.dll").unwrap(), Installed::Missing);
+        fs::write(
+            dir.join("d3d9.dll"),
+            fake_dll("ReShade", "6.8.0", Bitness::Bits32),
+        )
+        .unwrap();
+        assert_eq!(
+            installed(&dir, "d3d9.dll").unwrap(),
+            Installed::Reshade {
+                version: Some("6.8.0".into()),
+                bits: Some(Bitness::Bits32)
+            }
+        );
+        fs::write(
+            dir.join("opengl32.dll"),
+            fake_dll("Some Wrapper", "1.0", Bitness::Bits64),
+        )
+        .unwrap();
+        assert_eq!(installed(&dir, "opengl32.dll").unwrap(), Installed::Other);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn reads_cached_dll_names() {
         assert_eq!(cached_version("ReShade64-6.8.0-Addon.dll"), Some("6.8.0"));
+        assert_eq!(cached_version("ReShade32-6.8.0-Addon.dll"), Some("6.8.0"));
         assert_eq!(cached_version("ReShade64-x-Addon.dll"), None);
+        assert_eq!(cached_version("ReShade16-6.8.0-Addon.dll"), None);
         assert_eq!(cached_version("d3dcompiler_47.dll"), None);
         assert_eq!(cached_version("gposingway-8.3.1.zip"), None);
     }

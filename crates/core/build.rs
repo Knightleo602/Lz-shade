@@ -1,46 +1,85 @@
 //! Builds lzshade's ReShade add-on (`addon/`) with mingw-w64 so it can be
-//! embedded in the binary.
+//! embedded in the binary: `lzshade.addon64` for 64-bit games and
+//! `lzshade.addon32` for 32-bit ones, each with its own cross-compiler.
 //!
-//! Without the cross-compiler lzshade still builds, just without the add-on,
-//! and `lzshade install` says so. `LZSHADE_ADDON_CXX` picks another compiler.
-//! The add-on gets lzshade's version as a Windows version resource, which
-//! ReShade shows in its Add-ons tab, when mingw's `windres` (next to the
-//! compiler) is there.
+//! Without a compiler lzshade still builds, just without that add-on, and
+//! `lzshade install` says so. `LZSHADE_ADDON_CXX` and `LZSHADE_ADDON32_CXX`
+//! pick other compilers. The add-on gets lzshade's version as a Windows
+//! version resource, which ReShade shows in its Add-ons tab, when mingw's
+//! `windres` (next to the compiler) is there.
 
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// One build of the add-on.
+struct Addon {
+    file: &'static str,
+    /// The variable that picks another compiler, and the default one.
+    compiler_var: &'static str,
+    default_compiler: &'static str,
+    /// Set for lzshade's code when this add-on is built, and when it has a
+    /// version resource.
+    cfg: &'static str,
+    version_cfg: &'static str,
+    /// Whether lzshade needs this one: the 64-bit add-on is the one every
+    /// build is expected to have; the 32-bit one is extra (Windows' mingw-w64
+    /// is often 64-bit only).
+    required: bool,
+    is_64_bit: bool,
+}
+
+const ADDONS: [Addon; 2] = [
+    Addon {
+        file: "lzshade.addon64",
+        compiler_var: "LZSHADE_ADDON_CXX",
+        default_compiler: "x86_64-w64-mingw32-g++",
+        cfg: "lzshade_addon",
+        version_cfg: "lzshade_addon_version",
+        required: true,
+        is_64_bit: true,
+    },
+    Addon {
+        file: "lzshade.addon32",
+        compiler_var: "LZSHADE_ADDON32_CXX",
+        default_compiler: "i686-w64-mingw32-g++",
+        cfg: "lzshade_addon32",
+        version_cfg: "lzshade_addon32_version",
+        required: false,
+        is_64_bit: false,
+    },
+];
+
 fn main() {
-    println!("cargo::rustc-check-cfg=cfg(lzshade_addon)");
-    println!("cargo::rustc-check-cfg=cfg(lzshade_addon_version)");
-    println!("cargo::rerun-if-env-changed=LZSHADE_ADDON_CXX");
+    for addon in &ADDONS {
+        println!("cargo::rustc-check-cfg=cfg({})", addon.cfg);
+        println!("cargo::rustc-check-cfg=cfg({})", addon.version_cfg);
+        println!("cargo::rerun-if-env-changed={}", addon.compiler_var);
+    }
 
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let addon = manifest.join("../../addon");
+    let source = manifest.join("../../addon");
     // What goes into the add-on, not its tests, so editing those doesn't
     // rebuild lzshade.
     for dir in ["src", "compat", "third_party"] {
-        println!("cargo::rerun-if-changed={}", addon.join(dir).display());
+        println!("cargo::rerun-if-changed={}", source.join(dir).display());
     }
-
-    let cxx = env::var("LZSHADE_ADDON_CXX").unwrap_or_else(|_| "x86_64-w64-mingw32-g++".into());
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    for addon in &ADDONS {
+        build(addon, &source, &out_dir);
+    }
+}
+
+fn build(addon: &Addon, source: &Path, out_dir: &Path) {
+    let cxx = env::var(addon.compiler_var).unwrap_or_else(|_| addon.default_compiler.into());
     let Some(compiler) = find_program(&cxx) else {
-        // A path that never exists makes Cargo run this again on every
-        // build, so installing the compiler later is picked up. (Watching
-        // the compiler's own path doesn't work: packages install it with
-        // an old timestamp, which Cargo takes as unchanged.)
-        println!(
-            "cargo::rerun-if-changed={}",
-            out_dir.join("waiting-for-compiler").display()
-        );
+        wait_for_compiler(addon, &cxx, out_dir);
         return;
     };
     println!("cargo::rerun-if-changed={}", compiler.display());
 
-    let out = out_dir.join("lzshade.addon64");
-    let version = version_resource(&compiler, &out_dir);
+    let out = out_dir.join(addon.file);
+    let version = version_resource(&compiler, out_dir, addon.file);
     let mut command = Command::new(&compiler);
     command
         .args(["-std=c++20", "-O2", "-Wall", "-shared", "-s"])
@@ -58,10 +97,12 @@ fn main() {
         // ASLR and DEP, which newer binutils turn on anyway but older ones
         // don't, and no link timestamp, so the same source builds the same
         // add-on.
-        .args([
-            "-Wl,--dynamicbase,--nxcompat,--high-entropy-va",
-            "-Wl,--no-insert-timestamp",
-        ])
+        .args(["-Wl,--dynamicbase,--nxcompat", "-Wl,--no-insert-timestamp"]);
+    if addon.is_64_bit {
+        // 64-bit addresses for ASLR; the 32-bit linker doesn't take it.
+        command.arg("-Wl,--high-entropy-va");
+    }
+    command
         .args([
             "-DNOMINMAX",
             "-DWIN32_LEAN_AND_MEAN",
@@ -69,12 +110,12 @@ fn main() {
             "-D_UNICODE",
         ])
         .arg("-I")
-        .arg(addon.join("compat"))
+        .arg(source.join("compat"))
         .arg("-I")
-        .arg(addon.join("third_party/reshade"))
+        .arg(source.join("third_party/reshade"))
         .arg("-I")
-        .arg(addon.join("third_party/imgui"))
-        .arg(addon.join("src/lzshade_addon.cpp"));
+        .arg(source.join("third_party/imgui"))
+        .arg(source.join("src/lzshade_addon.cpp"));
     if let Some(resource) = &version {
         command.arg(resource);
     }
@@ -83,19 +124,63 @@ fn main() {
         .args(["-lws2_32", "-lgdi32", "-luser32"])
         .arg("-o")
         .arg(&out)
-        .status()
-        .unwrap_or_else(|err| panic!("running {}: {err}", compiler.display()));
-    assert!(status.success(), "building the ReShade add-on failed");
-    println!("cargo::rustc-cfg=lzshade_addon");
+        .status();
+    let failure = match status {
+        Ok(status) if status.success() => None,
+        Ok(status) => Some(status.to_string()),
+        Err(err) => Some(err.to_string()),
+    };
+    if let Some(why) = failure {
+        assert!(
+            !addon.required,
+            "building the ReShade add-on ({}) with {} failed: {why}",
+            addon.file,
+            compiler.display()
+        );
+        // A 32-bit compiler without its 32-bit libraries, say: lzshade is
+        // still useful without this one.
+        println!(
+            "cargo::warning=building {} with {} failed ({why}), so lzshade is built without it",
+            addon.file,
+            compiler.display()
+        );
+        return;
+    }
+    println!("cargo::rustc-cfg={}", addon.cfg);
     if version.is_some() {
-        println!("cargo::rustc-cfg=lzshade_addon_version");
+        println!("cargo::rustc-cfg={}", addon.version_cfg);
     }
 }
 
-/// Compiles a version resource carrying lzshade's version, with the
-/// `windres` that comes with the compiler. `None`, with a warning, when
-/// there isn't one.
-fn version_resource(compiler: &Path, out_dir: &Path) -> Option<PathBuf> {
+/// Has Cargo run this again once `addon`'s compiler, `cxx`, is installed.
+///
+/// Watching the compiler's own path doesn't work: packages install it with
+/// an old timestamp, which Cargo takes as unchanged. For the 64-bit add-on a
+/// path that never exists makes Cargo run this on every build, which also
+/// rebuilds lzshade each time. The optional 32-bit one isn't worth that, nor
+/// watching the folders in `PATH`, which change for other reasons too
+/// (`cargo install` writes to one): a new `PATH` or compiler variable picks
+/// it up, and so does `cargo clean -p lzshade-core`.
+fn wait_for_compiler(addon: &Addon, cxx: &str, out_dir: &Path) {
+    if addon.required {
+        println!(
+            "cargo::rerun-if-changed={}",
+            out_dir.join("waiting-for-compiler").display()
+        );
+    } else {
+        println!("cargo::rerun-if-env-changed=PATH");
+        println!(
+            "cargo::warning=no {cxx} found, so lzshade is built without {}; once it's \
+             installed, `cargo clean -p lzshade-core` builds it in",
+            addon.file
+        );
+    }
+}
+
+/// Compiles a version resource carrying lzshade's version for the add-on
+/// `file`, with the `windres` that comes with the compiler. `None`, with a
+/// warning, when there isn't one.
+fn version_resource(compiler: &Path, out_dir: &Path, file: &str) -> Option<PathBuf> {
     let name = compiler.file_name()?.to_str()?;
     let name = name.strip_suffix(".exe").unwrap_or(name);
     let windres_name = match name.strip_suffix("g++") {
@@ -111,9 +196,7 @@ fn version_resource(compiler: &Path, out_dir: &Path) -> Option<PathBuf> {
         })
         .or_else(|| find_program(&windres_name));
     let Some(windres) = windres else {
-        println!(
-            "cargo::warning=no {windres_name} found, so the ReShade add-on is built without a version"
-        );
+        println!("cargo::warning=no {windres_name} found, so {file} is built without a version");
         return None;
     };
 
@@ -144,7 +227,7 @@ BEGIN
       VALUE "FileDescription", "lzshade's ReShade add-on"
       VALUE "FileVersion", "{version}"
       VALUE "InternalName", "lzshade"
-      VALUE "OriginalFilename", "lzshade.addon64"
+      VALUE "OriginalFilename", "{file}"
       VALUE "ProductName", "lzshade"
       VALUE "ProductVersion", "{version}"
     END
@@ -156,8 +239,8 @@ BEGIN
 END
 "#
     );
-    let rc_path = out_dir.join("version.rc");
-    let object = out_dir.join("version.o");
+    let rc_path = out_dir.join(format!("{file}.rc"));
+    let object = out_dir.join(format!("{file}.res.o"));
     std::fs::write(&rc_path, rc).expect("writing version.rc");
     let built = Command::new(&windres)
         .arg("-i")
@@ -168,7 +251,7 @@ END
         .is_ok_and(|status| status.success());
     if !built {
         println!(
-            "cargo::warning={} couldn't build the add-on's version resource; building it without one",
+            "cargo::warning={} couldn't build {file}'s version resource; building it without one",
             windres.display()
         );
         return None;

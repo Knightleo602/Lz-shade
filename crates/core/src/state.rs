@@ -12,11 +12,16 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::renderer::{Bitness, GraphicsApi};
 use crate::{fsutil, paths};
 
 /// The single record of state files from before lzshade looked after
 /// more than one game belonged to this game, the only one it supported then.
 const LEGACY_GAME: &str = "ffxiv";
+
+/// The name ReShade was installed under before lzshade knew other graphics
+/// APIs, and so in records without `reshade_dll`.
+const LEGACY_RESHADE_DLL: &str = "dxgi.dll";
 
 /// What lzshade installed for one game.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -28,6 +33,12 @@ pub struct State {
     /// `reshade_version` was asked for by number, so updates keep it rather
     /// than moving to the latest.
     pub reshade_pinned: bool,
+    /// The name ReShade's DLL went into the game folder under, which says
+    /// the graphics API it was for. See [`State::reshade_dll_name`].
+    pub reshade_dll: Option<String>,
+    /// Whether ReShade (and lzshade's add-on) went in as 32 or 64-bit. See
+    /// [`State::bitness`].
+    pub bits: Option<Bitness>,
     /// Shader packs installed, by name, with their version.
     pub packs: BTreeMap<String, String>,
     /// gposingway's version, from before packs were described by game
@@ -53,6 +64,30 @@ struct StateFile {
 }
 
 impl State {
+    /// The name ReShade's DLL went into the game folder under. Records from
+    /// before lzshade knew other graphics APIs don't say, and mean
+    /// `dxgi.dll`, as does a name that isn't one of ReShade's: the record
+    /// is only trusted to pick a file in the game folder that ReShade uses.
+    pub fn reshade_dll_name(&self) -> &str {
+        self.reshade_dll
+            .as_deref()
+            .filter(|name| GraphicsApi::from_reshade_dll(name).is_some())
+            .unwrap_or(LEGACY_RESHADE_DLL)
+    }
+
+    /// Whether ReShade went in as 32 or 64-bit. Records from before lzshade
+    /// knew 32-bit games don't say, and mean 64-bit.
+    pub fn bitness(&self) -> Bitness {
+        self.bits.unwrap_or(Bitness::Bits64)
+    }
+
+    /// The graphics API and bitness ReShade was installed for, if it was.
+    pub fn installed_renderer(&self) -> Option<(GraphicsApi, Bitness)> {
+        self.reshade_version.as_ref()?;
+        let api = GraphicsApi::from_reshade_dll(self.reshade_dll_name())?;
+        Some((api, self.bitness()))
+    }
+
     /// Whether lzshade installed the native d3dcompiler_47.dll. State files
     /// from before `d3dcompiler_installed` existed only recorded the backup.
     pub fn owns_d3dcompiler(&self) -> bool {
@@ -171,6 +206,41 @@ mod tests {
         .unwrap();
         assert_eq!(file.games.len(), 2);
         assert!(file.games["relink"].reshade_pinned);
+    }
+
+    #[test]
+    fn older_records_mean_64_bit_dxgi() {
+        let file = parse(r#"{"games": {"ffxiv": {"reshade_version": "6.8.0"}}}"#).unwrap();
+        let ffxiv = &file.games["ffxiv"];
+        assert_eq!(ffxiv.reshade_dll_name(), "dxgi.dll");
+        assert_eq!(ffxiv.bitness(), Bitness::Bits64);
+        assert_eq!(
+            ffxiv.installed_renderer(),
+            Some((GraphicsApi::Dxgi, Bitness::Bits64))
+        );
+        // Nothing installed yet, nothing to keep.
+        assert_eq!(State::default().installed_renderer(), None);
+    }
+
+    #[test]
+    fn records_what_reshade_went_in_as() {
+        let state = State {
+            reshade_version: Some("6.8.0".into()),
+            reshade_dll: Some("d3d9.dll".into()),
+            bits: Some(Bitness::Bits32),
+            ..State::default()
+        };
+        let mut file = StateFile::default();
+        file.games.insert("old-game".into(), state.clone());
+        let text = serde_json::to_string(&file).unwrap();
+        assert!(text.contains(r#""reshade_dll":"d3d9.dll""#), "{text}");
+        assert!(text.contains(r#""bits":32"#), "{text}");
+        let read = parse(&text).unwrap();
+        assert_eq!(read.games["old-game"], state);
+        assert_eq!(
+            state.installed_renderer(),
+            Some((GraphicsApi::D3d9, Bitness::Bits32))
+        );
     }
 
     #[test]

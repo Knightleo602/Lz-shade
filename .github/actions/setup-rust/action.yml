@@ -1,7 +1,8 @@
 name: Set up Rust
 description: >
-  Installs the stable Rust toolchain, on Linux the mingw-w64 and musl
-  compilers lzshade's builds use, and caches Cargo's downloads and builds.
+  Installs the stable Rust toolchain, on Linux the mingw-w64 (64 and 32-bit)
+  and musl compilers lzshade's builds use, and caches Cargo's downloads and
+  builds.
 
 inputs:
   components:
@@ -12,9 +13,9 @@ inputs:
     default: ''
   compilers:
     description: >
-      Whether to install mingw-w64 (for the ReShade add-on and Windows builds)
-      and musl (for static Linux builds). Linux only; Windows runners ship
-      mingw-w64.
+      Whether to install mingw-w64 (for the 64 and 32-bit ReShade add-ons and
+      Windows builds) and musl (for static Linux builds). Linux only; Windows
+      runners ship a 64-bit mingw-w64, so their builds have no 32-bit add-on.
     default: 'true'
   cache:
     description: Whether to cache Cargo's downloads and build output.
@@ -28,7 +29,7 @@ runs:
       shell: bash
       run: |
         sudo apt-get update
-        sudo apt-get install -y g++-mingw-w64-x86-64 musl-tools
+        sudo apt-get install -y g++-mingw-w64-x86-64 g++-mingw-w64-i686 musl-tools
 
     - name: Install Rust
       shell: bash
