@@ -134,6 +134,17 @@ fn is_true(value: &str) -> bool {
     )
 }
 
+/// Gives the add-on this lzshade, if it runs a different one, so it can
+/// read files this one has upgraded. Does nothing when no game has the
+/// add-on's copy yet.
+pub(crate) fn refresh_helper() -> Result<()> {
+    let helper = helper_path()?;
+    if helper.is_file() && !helper_is_current(&helper)? {
+        copy_self_to(&helper)?;
+    }
+    Ok(())
+}
+
 /// Whether `helper` holds the same lzshade as the one running now.
 fn helper_is_current(helper: &Path) -> Result<bool> {
     let exe = std::env::current_exe().context("finding the lzshade binary")?;

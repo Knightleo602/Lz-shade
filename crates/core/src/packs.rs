@@ -684,7 +684,8 @@ mod tests {
             .broken
             .insert("broken".into(), "reading broken.yaml: bad".into());
 
-        // Listing is what counts: a game it doesn't suit still gets it.
+        // Exactly the listed packs, in order; a broken file or a name no
+        // pack has is reported instead.
         let listed_packs = listed(
             available.clone(),
             &["gposingway".into(), "broken".into(), "missing".into()],
@@ -697,7 +698,7 @@ mod tests {
             "{:?}",
             listed_packs.broken
         );
-        // And a game that suits it doesn't, unless it lists it.
+        // An empty list gets no packs at all.
         assert!(listed(available, &[]).packs.is_empty());
     }
 
