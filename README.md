@@ -26,8 +26,8 @@ as starting points (see [Ready-made files](#ready-made-files)).
 | Windows | Built and tested under Wine and in CI. Not yet tried with a game on real Windows ([details](#windows)). |
 
 Prebuilt Linux and Windows binaries are on the
-[releases page](https://github.com/Knightleo602/Lz-shade/releases) once
-there are releases. To build it yourself, see [Build](#build).
+[releases page](https://github.com/Knightleo602/Lz-shade/releases). To build
+it yourself, see [Build](#build).
 
 ## Quick start
 
@@ -631,11 +631,22 @@ its tag is taken as released.
 
 ## Roadmap
 
-1. CLI: install, update, uninstall and backups, per game
-2. A C++ ReShade add-on with a local API for presets, techniques and uniforms
-3. Game-specific integrations, like a Dalamud plugin for FFXIV: preset switching, toggles, and rules for photo mode, cutscenes and zones
-4. A full in-game effect editor, with ReShade's own overlay kept as a fallback
-5. A Tauri desktop app built on `lzshade-core`
+Done, as of 0.1.0:
+
+- The CLI: install, update, uninstall and backups, per game
+- Updates at game start, through a C++ ReShade add-on that holds ReShade's
+  first shader load until they're in
+- Shader packs and GitHub shader repositories, compute shaders included
+- Linux (Wine and Proton) and Windows; Direct3D 9 to 12 and OpenGL, 32 and
+  64-bit
+- Releases with prebuilt Linux and Windows binaries
+
+Next:
+
+1. A local API in the add-on for presets, techniques and uniforms
+2. Game-specific integrations, like a Dalamud plugin for FFXIV: preset switching, toggles, and rules for photo mode, cutscenes and zones
+3. A full in-game effect editor, with ReShade's own overlay kept as a fallback
+4. A Tauri desktop app built on `lzshade-core`
 
 ## License
 
