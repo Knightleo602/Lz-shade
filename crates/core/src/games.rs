@@ -1277,14 +1277,21 @@ pub fn exe_candidates(install_dir: &Path) -> Vec<ExeCandidate> {
     found
 }
 
-/// Picks the game's exe in its install folder: the one that imports a
-/// graphics API lzshade installs ReShade for (Direct3D 9–12 or OpenGL), if
-/// exactly one does.
+/// Picks the game's exe in its install folder: the one that imports
+/// Direct3D 10–12, if exactly one does, or else the one that imports another
+/// graphics API lzshade installs ReShade for (Direct3D 9 or OpenGL), if
+/// exactly one does. Launchers and tools next to a game often use those.
 pub fn find_exe(install_dir: &Path) -> Result<ExeCandidate> {
     let candidates = exe_candidates(install_dir);
     let supported: Vec<&ExeCandidate> =
         candidates.iter().filter(|exe| exe.is_supported()).collect();
-    match supported.as_slice() {
+    let dxgi: Vec<&ExeCandidate> = supported
+        .iter()
+        .copied()
+        .filter(|exe| exe.api == GraphicsApi::Dxgi)
+        .collect();
+    let picks = if dxgi.len() == 1 { dxgi } else { supported };
+    match picks.as_slice() {
         [exe] => Ok((*exe).clone()),
         [] if candidates.is_empty() => bail!(
             "found no .exe in {}; pass --exe with the game's exe",
@@ -1553,6 +1560,17 @@ windows:
             (found.api, found.bits),
             (GraphicsApi::D3d9, Bitness::Bits32)
         );
+
+        // Next to a Direct3D 10–12 exe, one using Direct3D 9 or OpenGL is
+        // taken for a launcher or tool.
+        write("Viewer.exe", Bitness::Bits64, &["opengl32.dll"]);
+        write("bin/Game.exe", Bitness::Bits64, &["d3d11.dll"]);
+        assert_eq!(find_exe(&root).unwrap().path, Path::new("bin/Game.exe"));
+        // Without one, two others are too many to choose from.
+        write("bin/Game.exe", Bitness::Bits32, &["d3d9.dll"]);
+        let err = format!("{:#}", find_exe(&root).unwrap_err());
+        assert!(err.contains("more than one exe"), "{err}");
+        fs::remove_file(root.join("Viewer.exe")).unwrap();
 
         // A Vulkan exe isn't one lzshade can install for, so it's no pick.
         write("bin/Game.exe", Bitness::Bits64, &["vulkan-1.dll"]);

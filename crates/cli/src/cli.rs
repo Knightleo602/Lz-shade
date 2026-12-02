@@ -51,7 +51,9 @@ pub enum Command {
     /// Install or bring up to date ReShade and the shaders (and in a Wine
     /// prefix, d3dcompiler_47)
     Install {
-        /// Reinstall ReShade and the shaders even if they're up to date
+        /// Reinstall ReShade and the shaders even if they're up to date, and
+        /// put ReShade in place of another DLL under its name (backing that
+        /// one up)
         #[arg(long)]
         force: bool,
 
