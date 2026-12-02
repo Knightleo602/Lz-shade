@@ -800,7 +800,8 @@ pub fn yaml_str(value: &str) -> String {
 const MORE_SETTINGS: &str = "\
 # More that can go in a game's file (see lzshade's README):
 #
-# d3dcompiler: false    # leave the prefix's d3dcompiler_47.dll alone (Linux)
+# d3dcompiler: false    # Linux only: leave the Wine prefix's d3dcompiler_47.dll
+#                       # alone
 #
 # reshade_ini:          # ReShade.ini settings, filled in when missing
 #   GENERAL:

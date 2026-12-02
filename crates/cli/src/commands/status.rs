@@ -49,18 +49,20 @@ fn print_status(status: &Status) {
     }
     println!();
 
-    row(
-        "d3dcompiler_47",
-        match status.d3dcompiler {
-            None if install.prefix.is_none() => "Windows' own",
-            None => "left to the game (its file turns this off)",
-            Some(DllKind::Native) => "native DLL in system32 (good)",
-            Some(DllKind::WineBuiltin | DllKind::WinePlaceholder) => {
-                "Wine's own copy; ReShade needs the native DLL"
-            }
-            Some(DllKind::Missing) => "missing from system32",
-        },
-    );
+    // Only a Wine prefix needs lzshade's d3dcompiler_47; Windows ships it.
+    if install.prefix.is_some() {
+        row(
+            "d3dcompiler_47",
+            match status.d3dcompiler {
+                None => "left to the game (its file turns this off)",
+                Some(DllKind::Native) => "native DLL in system32 (good)",
+                Some(DllKind::WineBuiltin | DllKind::WinePlaceholder) => {
+                    "Wine's own copy; ReShade needs the native DLL"
+                }
+                Some(DllKind::Missing) => "missing from system32",
+            },
+        );
+    }
 
     let Some(game) = &status.game else {
         row(
