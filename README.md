@@ -532,7 +532,8 @@ PowerShell's `Invoke-WebRequest`) replaced by a stand-in.
 `addon/tests/run.sh` builds a stand-in ReShade and game, installs lzshade
 into a throwaway game folder and prefix, and checks that an update goes in
 before ReShade loads shaders and that a failed update lets the game go. It
-needs Wine and mingw-w64 (`WINE=` picks the wine binary), but no network:
+needs Wine, mingw-w64 and Python 3 (`WINE=` picks the wine binary), but no
+network:
 ReShade comes from a stand-in in lzshade's cache.
 
 CI runs each check as its own job, so the run's graph shows which one failed:
