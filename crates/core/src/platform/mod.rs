@@ -14,6 +14,8 @@
 //! - `steam_roots()`: Steam's own folders, to read its library list from
 //! - `make_executable(path)`: lets a copied binary run
 //! - `detach(command)`: keeps a background process apart from the game
+//! - `own_process_group(command)` and `kill_tree(child)`: lets a script that
+//!   runs too long be stopped along with whatever it started
 //! - `keep_stdio_private()`: stops processes lzshade starts from holding on
 //!   to its stdin and stdout, which the add-on waits on
 //! - `reshade_cache_dirs(prefix)`: where ReShade keeps compiled shaders

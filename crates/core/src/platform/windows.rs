@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 
 use anyhow::Result;
 use windows_sys::Win32::Foundation::{
@@ -134,6 +134,21 @@ pub fn make_executable(_path: &Path) -> Result<()> {
 /// No console window, and a process group of its own.
 pub fn detach(command: &mut Command) {
     command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+}
+
+/// Nothing to do: [`kill_tree`] finds a script's children by their parent.
+pub fn own_process_group(_command: &mut Command) {}
+
+/// Kills `child` and the processes it started.
+pub fn kill_tree(child: &mut Child) {
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &child.id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    let _ = child.kill();
 }
 
 /// Windows children inherit every inheritable handle, and the add-on's

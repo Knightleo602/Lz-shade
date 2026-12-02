@@ -31,12 +31,14 @@ pub fn run(overrides: &Overrides, purge: bool, yes: bool) -> Result<()> {
         }
     }
     // A purge deletes the cache, so not while a download is writing to it.
-    let _downloads = if purge {
+    let downloads = if purge {
         Some(wait_for_downloads()?)
     } else {
         None
     };
     let summary = uninstall::run(&install, &plan, &options, &TermReporter::new())?;
+    drop(downloads);
+    uninstall::remove_data_dir(&plan);
     print_summary(&summary, &plan, &install);
     Ok(())
 }
