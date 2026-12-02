@@ -156,8 +156,8 @@ pub fn selected_id(games: &Games, overrides: &Overrides) -> Result<String> {
     match games.ids().as_slice() {
         [id] => Ok((*id).to_owned()),
         [] => bail!(
-            "lzshade isn't looking after any games yet; add one with `lzshade game add ffxiv` \
-             or `lzshade game add <id> --steam <app>`"
+            "lzshade isn't looking after any games yet; add one with `lzshade game add \
+             --game-path <folder>` or `lzshade game add --steam <app>`"
         ),
         ids => bail!(
             "lzshade looks after several games ({}); pick one with --game <id>, or set LZSHADE_GAME",

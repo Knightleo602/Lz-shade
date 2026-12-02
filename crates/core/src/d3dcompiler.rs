@@ -3,9 +3,8 @@
 //!
 //! The native DLL goes into the prefix's system folder rather than the game
 //! folder, so `WINEDLLOVERRIDES` can be left alone, in a Proton prefix or any
-//! other. Wine may
-//! put its own copy back when the launcher or Proton updates it, so this is
-//! checked on every update, not just at install.
+//! other. Wine may put its own copy back when the launcher or Proton updates
+//! it, so this is checked on every update, not just at install.
 //!
 //! A 64-bit game loads it from `system32`. A 32-bit game loads the 32-bit
 //! DLL from `syswow64` in a 64-bit prefix, or from `system32` in a 32-bit

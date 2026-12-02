@@ -1,5 +1,5 @@
-//! The games lzshade looks after: one YAML file each in
-//! `~/.config/lzshade/games/`, named after the game's id.
+//! The games lzshade looks after: one YAML file each in lzshade's games
+//! folder (`~/.config/lzshade/games/` on Linux), named after the game's id.
 //!
 //! A game's file says how to find the game (through Steam, at fixed paths, or
 //! by running a script), which exe ReShade goes next to, and anything

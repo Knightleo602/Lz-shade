@@ -13,8 +13,8 @@ Linux and natively on Windows.
   whichever launcher starts the game.
 
 Each game is described by a YAML file, so supporting a new game means writing
-a file, not changing lzshade. A few ready-made game and pack files ship with
-it as starting points (see [Ready-made files](#ready-made-files)).
+a file, not changing lzshade. A ready-made game file and pack ship with it
+as starting points (see [Ready-made files](#ready-made-files)).
 
 ## Status
 
@@ -118,7 +118,7 @@ files, and good examples to copy from when writing your own.
 
 | File | For | What it does |
 |---|---|---|
-| [`games/ffxiv.yaml`](games/ffxiv.yaml) | Final Fantasy XIV | Finds the game through XIVLauncher's settings (on Linux, XIVLauncher.Core native, Flatpak, or through Steam), or on Windows the usual install folders; gets the gposingway pack |
+| [`games/ffxiv.yaml`](games/ffxiv.yaml) | Final Fantasy XIV | Finds the game through XIVLauncher's settings (on Linux, XIVLauncher.Core native, Flatpak, or through Steam with XLM), or on Windows the usual install folders; gets the gposingway pack |
 | [`packs/gposingway.yaml`](packs/gposingway.yaml) | [gposingway](https://github.com/gposingway/gposingway) | Installs and updates gposingway's shaders and presets from its releases; suggested for games whose exe is `ffxiv_dx11.exe` or Steam app 39210 |
 
 `game add` copies a game file into your games folder, so you edit the copy.
@@ -356,7 +356,7 @@ show up twice in ReShade.
 
 `lzshade update` checks reshade.me, each pack and each repo, and installs
 whatever is newer. It also repairs anything that went missing since the
-install: ReShade's DLL, the shader and preset folders, `ReShade.ini`, and the
+install: ReShade's DLL, each pack's folders and files, `ReShade.ini`, and the
 native `d3dcompiler_47.dll` when Wine has put its own copy back. Nothing is
 downloaded when everything is current.
 
