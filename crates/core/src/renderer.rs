@@ -110,6 +110,16 @@ impl GraphicsApi {
     pub fn needs_d3dcompiler(self) -> bool {
         matches!(self, GraphicsApi::Dxgi | GraphicsApi::D3d9)
     }
+
+    /// Whether ReShade runs compute shaders for this API. It refuses them
+    /// for Direct3D 9 and 10; Direct3D 10 shares `dxgi` with 11 and 12,
+    /// which can, so it counts as able.
+    pub fn runs_compute_shaders(self) -> bool {
+        matches!(
+            self,
+            GraphicsApi::Dxgi | GraphicsApi::OpenGl | GraphicsApi::Vulkan
+        )
+    }
 }
 
 /// Why lzshade doesn't install ReShade for Vulkan games on `os`.
