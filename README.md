@@ -520,15 +520,20 @@ Release builds use fat LTO, one codegen unit, stripped symbols and
 ## Testing
 
 ```bash
-cargo test                       # unit tests
-cargo test -- --ignored          # also runs the built-in packs' check scripts (needs the network)
+cargo test                          # all tests, local only
 cargo build && addon/tests/run.sh   # the add-on under Wine
 ```
+
+Tests never touch the network. The built-in packs' check scripts run
+against a saved copy of the file they fetch
+(`crates/core/testdata/gposingway-definitions.json`), with `curl` (or
+PowerShell's `Invoke-WebRequest`) replaced by a stand-in.
 
 `addon/tests/run.sh` builds a stand-in ReShade and game, installs lzshade
 into a throwaway game folder and prefix, and checks that an update goes in
 before ReShade loads shaders and that a failed update lets the game go. It
-needs Wine, mingw-w64 and the network (`WINE=` picks the wine binary).
+needs Wine and mingw-w64 (`WINE=` picks the wine binary), but no network:
+ReShade comes from a stand-in in lzshade's cache.
 
 CI runs each check as its own job, so the run's graph shows which one failed:
 
@@ -537,7 +542,6 @@ CI runs each check as its own job, so the run's graph shows which one failed:
 | Format | Linux | |
 | Clippy | Linux, Windows | |
 | Test | Linux, Windows | |
-| Pack check scripts | Linux, Windows (network) | Test |
 | Release build | Linux, cross-building for Linux (static, musl) and Windows | Format, Clippy, Test |
 
 The release build's packages are kept as the run's artifacts for a week.

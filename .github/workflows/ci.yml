@@ -2,8 +2,9 @@ name: CI
 
 # Each check is a job of its own, so the run's graph shows which one failed:
 # formatting, clippy and the tests on both systems run side by side, then
-# the built-in packs' check scripts (after the tests) and the release build
-# (after everything else). The Release workflow runs all of this too.
+# the release build once they pass. The tests are local only: nothing they
+# run touches the network (the built-in packs' check scripts run against a
+# saved copy of what they fetch). The Release workflow runs all of this too.
 on:
   push:
     branches: [master]
@@ -63,33 +64,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: test
       - name: Unit tests
         run: cargo test --locked
-
-  packs:
-    name: Pack check scripts (${{ matrix.name }})
-    # Runs the built-in packs' real check scripts (shell on Linux, PowerShell
-    # on Windows), which need the network, so a failure here can be an
-    # outage upstream rather than a bug.
-    needs: test
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Linux
-            runner: ubuntu-24.04
-          - name: Windows
-            runner: windows-latest
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v5
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: test
-      - name: Run the check scripts
-        run: cargo test --locked -- --ignored
 
   build:
     name: Release build

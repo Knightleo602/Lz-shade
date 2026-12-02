@@ -701,32 +701,110 @@ mod tests {
         assert!(listed(available, &[]).packs.is_empty());
     }
 
+    /// Runs the built-in gposingway pack's real `check` script against a
+    /// saved copy of the file it reads, with the download replaced by a
+    /// stand-in that serves the copy, so it needs no network.
     #[test]
-    #[ignore = "runs the built-in packs' check scripts, which need the network"]
-    fn built_in_check_scripts_find_a_release() {
-        for pack in bundled() {
-            let (program, args) = pack.shell.split_first().unwrap();
-            let output = std::process::Command::new(program)
-                .args(args)
-                .arg(&pack.check)
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success(),
-                "{}: {}",
-                pack.name,
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let release = parse_release(&stdout)
-                .unwrap_or_else(|err| panic!("{}: {err:#}\n{stdout}", pack.name));
-            assert!(
-                release.url.ends_with(".zip"),
-                "{}: {}",
-                pack.name,
-                release.url
-            );
-        }
+    fn gposingways_check_script_reads_a_release() {
+        let dir = std::env::temp_dir().join(format!("lzshade-test-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let definitions = dir.join("gposingway-definitions.json");
+        fs::write(
+            &definitions,
+            include_str!("../testdata/gposingway-definitions.json"),
+        )
+        .unwrap();
+        let requested = dir.join("requested");
+        let pack = bundled()
+            .into_iter()
+            .find(|pack| pack.name == "gposingway")
+            .unwrap();
+
+        let mut command = mocked_check(&pack, &dir);
+        command
+            .env("LZSHADE_TEST_DEFINITIONS", &definitions)
+            .env("LZSHADE_TEST_REQUESTED", &requested)
+            // Anything that reached for the network anyway would fail
+            // rather than pass.
+            .env("https_proxy", "http://127.0.0.1:9")
+            .env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .env("http_proxy", "http://127.0.0.1:9")
+            .env("ALL_PROXY", "http://127.0.0.1:9")
+            .stdin(std::process::Stdio::null());
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let release = parse_release(&stdout).unwrap_or_else(|err| panic!("{err:#}\n{stdout}"));
+        assert_eq!(release.version, "9.9.9");
+        assert_eq!(release.url, "https://example.com/gposingway-test.zip");
+        // Only the retired files, not the optional extras listed after them.
+        assert_eq!(
+            release.remove,
+            [
+                PathBuf::from("reshade-shaders/Shaders/Retired.fx"),
+                PathBuf::from("reshade-shaders/Shaders/Old/Gone.fx"),
+                PathBuf::from("reshade-presets/Dropped"),
+            ]
+        );
+        let url = fs::read_to_string(&requested).unwrap();
+        assert!(
+            url.trim().starts_with("https://") && url.contains("gposingway-definitions.json"),
+            "the script asked for {url:?}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The pack's check script with `curl` replaced by one that records the
+    /// URL it was given and prints the saved copy instead.
+    #[cfg(unix)]
+    fn mocked_check(pack: &Pack, dir: &Path) -> std::process::Command {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let curl = bin.join("curl");
+        fs::write(
+            &curl,
+            "#!/bin/sh\n\
+             for arg; do url=$arg; done\n\
+             printf '%s' \"$url\" > \"$LZSHADE_TEST_REQUESTED\"\n\
+             cat \"$LZSHADE_TEST_DEFINITIONS\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
+
+        let (program, args) = pack.shell.split_first().unwrap();
+        let mut command = std::process::Command::new(program);
+        command.args(args).arg(&pack.check).env("PATH", path);
+        command
+    }
+
+    /// The pack's check script with `Invoke-WebRequest` replaced by one that
+    /// records the URL it was given and returns the saved copy instead.
+    /// PowerShell runs a function ahead of a cmdlet of the same name.
+    #[cfg(windows)]
+    fn mocked_check(pack: &Pack, _dir: &Path) -> std::process::Command {
+        const MOCK: &str = "\
+function Invoke-WebRequest {
+  param([switch]$UseBasicParsing, [int]$TimeoutSec, [Parameter(Position = 0)][string]$Uri)
+  Set-Content -LiteralPath $env:LZSHADE_TEST_REQUESTED -Value $Uri -NoNewline
+  [pscustomobject]@{
+    RawContentStream = [IO.MemoryStream]::new([IO.File]::ReadAllBytes($env:LZSHADE_TEST_DEFINITIONS))
+  }
+}
+";
+        let (program, args) = pack.shell.split_first().unwrap();
+        let mut command = std::process::Command::new(program);
+        command.args(args).arg(format!("{MOCK}{}", pack.check));
+        command
     }
 
     #[test]
