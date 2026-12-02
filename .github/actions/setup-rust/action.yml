@@ -19,9 +19,6 @@ inputs:
   cache:
     description: Whether to cache Cargo's downloads and build output.
     default: 'true'
-  cache-key:
-    description: Jobs with the same key share a cache, such as the test jobs.
-    default: ''
 
 runs:
   using: composite
@@ -48,5 +45,3 @@ runs:
     - name: Cache Cargo
       if: inputs.cache == 'true'
       uses: Swatinem/rust-cache@v2
-      with:
-        shared-key: ${{ inputs.cache-key }}

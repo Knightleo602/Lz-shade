@@ -1,0 +1,16 @@
+{
+  "version": "9.9.9",
+  "gposingwayUrl": "https://example.com/gposingway-test.zip",
+  "Deprecated": [
+    "reshade-shaders\\Shaders\\Retired.fx",
+    "reshade-shaders\\Shaders\\Old\\Gone.fx",
+    "reshade-presets\\Dropped"
+  ],
+  "Optional": [
+    {
+      "Name": "Extra",
+      "Url": "https://example.com/extra.zip",
+      "Mappings": "Extra-main\\Shaders:reshade-shaders\\Shaders"
+    }
+  ]
+}
