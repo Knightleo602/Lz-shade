@@ -15,6 +15,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::thread;
 
 use anyhow::{Context, Result, bail};
 
@@ -259,39 +260,67 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
         );
     }
 
+    let pinned = pinned_version(&options.reshade, &state, installed_here);
+    if let Some(version) = &pinned {
+        if !reshade::is_version(version) {
+            bail!("{version:?} isn't a ReShade version number");
+        }
+        // An older ReShade wouldn't load lzshade's add-on, so updates at
+        // game start would quietly stop.
+        if matches!(options.reshade, ReshadeChoice::Pin(_))
+            && reshade::is_older(version, addon::MIN_RESHADE)
+            && addon::updates_at_game_start(&game_dir)
+        {
+            bail!(
+                "lzshade's add-on needs ReShade {} or newer, so with ReShade {version} the \
+                 game would stop updating as it starts; pin {} or newer, or turn those \
+                 updates off first with `lzshade auto-update off`",
+                addon::MIN_RESHADE,
+                addon::MIN_RESHADE
+            );
+        }
+    }
+    // With a pinned version the latest is only looked up to say whether a
+    // newer one is out, and only for updates.
+    let want_latest = pinned.is_none() || options.reshade == ReshadeChoice::AsBefore;
+
+    // Every check is a network round trip (or a pack's script), and at game
+    // start they all count against the add-on's few seconds, so they run at
+    // the same time rather than one after another.
     reporter.step("Checking the latest ReShade version");
-    let (reshade_version, reshade_pinned, reshade_latest) =
-        match pinned_version(&options.reshade, &state, installed_here) {
-            Some(version) => {
-                if !reshade::is_version(&version) {
-                    bail!("{version:?} isn't a ReShade version number");
-                }
-                // An older ReShade wouldn't load lzshade's add-on, so updates
-                // at game start would quietly stop.
-                if matches!(options.reshade, ReshadeChoice::Pin(_))
-                    && reshade::is_older(&version, addon::MIN_RESHADE)
-                    && addon::updates_at_game_start(&game_dir)
-                {
-                    bail!(
-                        "lzshade's add-on needs ReShade {} or newer, so with ReShade {version} the \
-                         game would stop updating as it starts; pin {} or newer, or turn those \
-                         updates off first with `lzshade auto-update off`",
-                        addon::MIN_RESHADE,
-                        addon::MIN_RESHADE
-                    );
-                }
-                // Only to say whether a newer one is out, so a failure here
-                // shouldn't stop the update.
-                let latest = (options.reshade == ReshadeChoice::AsBefore)
-                    .then(|| reshade::fetch_latest_version().ok())
-                    .flatten();
-                (version, true, latest)
-            }
-            None => {
-                let latest = reshade::fetch_latest_version()?;
-                (latest.clone(), false, Some(latest))
-            }
-        };
+    if !install.packs.is_empty() {
+        reporter.step("Checking the shader packs");
+    }
+    if !install.repos.is_empty() {
+        reporter.step("Checking the shader repositories");
+    }
+    let (latest, releases, commits) = thread::scope(|scope| {
+        let latest = want_latest.then(|| scope.spawn(reshade::fetch_latest_version));
+        let releases: Vec<_> = install
+            .packs
+            .iter()
+            .map(|pack| scope.spawn(move || packs::latest(pack, install)))
+            .collect();
+        let commits: Vec<_> = install
+            .repos
+            .iter()
+            .map(|repo| scope.spawn(move || repos::latest_commit(repo)))
+            .collect();
+        (
+            latest.map(join),
+            releases.into_iter().map(join).collect::<Vec<_>>(),
+            commits.into_iter().map(join).collect::<Vec<_>>(),
+        )
+    });
+
+    let (reshade_version, reshade_pinned, reshade_latest) = match pinned {
+        // A failed lookup here shouldn't stop the update.
+        Some(version) => (version, true, latest.and_then(Result::ok)),
+        None => {
+            let latest = latest.unwrap_or_else(reshade::fetch_latest_version)?;
+            (latest.clone(), false, Some(latest))
+        }
+    };
 
     let mut notes = Vec::new();
     if reshade_pinned
@@ -312,20 +341,18 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
         options.force,
     );
 
-    if !install.packs.is_empty() {
-        reporter.step("Checking the shader packs");
-    }
     let packs: Vec<PackPlan> = install
         .packs
         .iter()
         .cloned()
-        .map(|pack| {
+        .zip(releases)
+        .map(|(pack, release)| {
             let recorded = state
                 .packs
                 .get(&pack.name)
                 .filter(|_| installed_here)
                 .map(String::as_str);
-            match packs::latest(&pack, install) {
+            match release {
                 Ok(release) => PackPlan {
                     action: version_action(
                         recorded,
@@ -349,20 +376,18 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
         })
         .collect();
 
-    if !install.repos.is_empty() {
-        reporter.step("Checking the shader repositories");
-    }
     let repos: Vec<RepoPlan> = install
         .repos
         .iter()
         .cloned()
-        .map(|repo| {
+        .zip(commits)
+        .map(|(repo, commit)| {
             let recorded = state
                 .repos
                 .get(&repo.name)
                 .filter(|_| installed_here)
                 .map(String::as_str);
-            match repos::latest_commit(&repo) {
+            match commit {
                 Ok(commit) => RepoPlan {
                     action: version_action(
                         recorded,
@@ -402,6 +427,13 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
         pack_errors: install.pack_errors.clone(),
         reshade_ini,
     })
+}
+
+/// The result of a scoped thread, passing a panic on as it was.
+fn join<T>(handle: thread::ScopedJoinHandle<'_, T>) -> T {
+    handle
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 /// Works out what `lzshade update` would change: the same as an install that

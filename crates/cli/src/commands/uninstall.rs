@@ -6,6 +6,7 @@ use lzshade_core::game::{self, GameInstall, Overrides};
 use lzshade_core::uninstall::{self, Summary};
 use lzshade_core::{backups, fsutil, paths};
 
+use crate::background::wait_for_downloads;
 use crate::output::{TermReporter, command_for, confirm, megabytes, row};
 
 pub fn run(overrides: &Overrides, purge: bool, yes: bool) -> Result<()> {
@@ -29,6 +30,12 @@ pub fn run(overrides: &Overrides, purge: bool, yes: bool) -> Result<()> {
             return Ok(());
         }
     }
+    // A purge deletes the cache, so not while a download is writing to it.
+    let _downloads = if purge {
+        Some(wait_for_downloads()?)
+    } else {
+        None
+    };
     let summary = uninstall::run(&install, &plan, &options, &TermReporter::new())?;
     print_summary(&summary, &plan, &install);
     Ok(())

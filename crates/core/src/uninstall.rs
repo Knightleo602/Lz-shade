@@ -4,6 +4,7 @@
 //! so an uninstall can be undone by hand. With `purge` they're deleted, along
 //! with every backup, lzshade's downloads and ReShade's compiled-shader cache.
 
+use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
@@ -46,8 +47,10 @@ pub struct Plan {
     pub game_files: Vec<PathBuf>,
     /// The game folder has a `dxgi.dll` that isn't ReShade; it's left alone.
     pub foreign_dxgi: bool,
-    /// Extra folders deleted by a purge.
+    /// Extra files and folders deleted by a purge.
     pub purge_dirs: Vec<PathBuf>,
+    /// lzshade's data folder, removed after a purge if nothing else is in it.
+    pub data_dir: Option<PathBuf>,
     /// Other games lzshade has installed, whose sake a purge keeps
     /// lzshade's downloads for.
     pub other_games: Vec<String>,
@@ -105,12 +108,17 @@ pub fn plan(install: &GameInstall, options: &Options) -> Result<Plan> {
         .filter(|id| *id != install.id)
         .collect();
     let mut purge_dirs = Vec::new();
+    let mut data_dir = None;
     if options.purge {
         purge_dirs.push(game_dir.join(backups::DIR));
         // Downloads, the add-on's copy of lzshade and the other games'
-        // records live here, so it only goes with the last game.
+        // records live here, so they only go with the last game. Only
+        // lzshade's own entries are deleted: `LZSHADE_DATA_DIR` can point
+        // at a folder that holds other things too.
         if other_games.is_empty() {
-            purge_dirs.push(paths::data_dir()?);
+            let dir = paths::data_dir()?;
+            purge_dirs.extend(paths::DATA_ENTRIES.iter().map(|name| dir.join(name)));
+            data_dir = Some(dir);
         }
         purge_dirs.extend(platform::reshade_cache_dirs(install.prefix.as_deref()));
         purge_dirs.retain(|dir| dir.symlink_metadata().is_ok());
@@ -121,6 +129,7 @@ pub fn plan(install: &GameInstall, options: &Options) -> Result<Plan> {
         game_files,
         foreign_dxgi,
         purge_dirs,
+        data_dir,
         other_games,
     })
 }
@@ -183,9 +192,22 @@ pub fn run(
     }
 
     for dir in &plan.purge_dirs {
+        // The install record has gone already, with the game's state.
+        if dir.symlink_metadata().is_err() {
+            continue;
+        }
         reporter.step(&format!("Deleting {}", dir.display()));
         fsutil::remove_path(dir)?;
         deleted.push(dir.clone());
+    }
+    if let Some(dir) = &plan.data_dir {
+        // Held by this purge; on Windows it may only go once that ends.
+        let _ = fs::remove_file(paths::download_lock()?);
+        // The folder only goes if it's empty now, so nothing lzshade didn't
+        // make is lost.
+        if fs::remove_dir(dir).is_ok() {
+            deleted.push(dir.clone());
+        }
     }
 
     if plan.installed_here {

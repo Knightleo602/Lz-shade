@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -20,16 +21,40 @@ const TEXT_LIMIT: u64 = 10 * 1024 * 1024;
 const TEXT_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// A backstop for big downloads, so a connection that stalls mid-body can't
+/// hang a background download (and the lock it holds) forever. An hour
+/// covers a 500 MB pack at about 140 KB/s.
+const BODY_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
-/// An HTTP client. `total` caps the whole request, body included.
-fn agent(total: Option<Duration>) -> ureq::Agent {
+/// An HTTP client. `total` caps the whole request, body included; `body`
+/// caps reading the body.
+///
+/// Every request is HTTPS, redirects included: nothing lzshade downloads is
+/// checked against a signature, so the transport is what vouches for it.
+fn agent(total: Option<Duration>, body: Option<Duration>) -> ureq::Agent {
     ureq::Agent::config_builder()
         .user_agent(USER_AGENT)
+        .https_only(true)
         .timeout_global(total)
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_recv_response(Some(RESPONSE_TIMEOUT))
+        .timeout_recv_body(body)
         .build()
         .into()
+}
+
+/// The client for small text requests. One shared agent keeps connections
+/// open between requests, so checking several repos on GitHub reuses one
+/// TLS connection instead of opening one each.
+fn text_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| agent(Some(TEXT_TIMEOUT), None))
+}
+
+/// The client for file downloads.
+fn file_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| agent(None, Some(BODY_TIMEOUT)))
 }
 
 /// Fetches a small text resource.
@@ -39,7 +64,7 @@ pub fn get_text(url: &str) -> Result<String> {
 
 /// Fetches a small text resource, asking for the `accept` media type.
 pub fn get_text_as(url: &str, accept: &str) -> Result<String> {
-    let mut response = agent(Some(TEXT_TIMEOUT))
+    let mut response = text_agent()
         .get(url)
         .header("Accept", accept)
         .call()
@@ -57,7 +82,7 @@ pub fn get_text_as(url: &str, accept: &str) -> Result<String> {
 /// The data goes to `dest.part` first and is renamed when complete, so a
 /// cut-off download never looks finished.
 pub fn download_file(url: &str, dest: &Path, reporter: &dyn Reporter) -> Result<()> {
-    let mut response = agent(None)
+    let mut response = file_agent()
         .get(url)
         .call()
         .with_context(|| format!("downloading {url}"))?;

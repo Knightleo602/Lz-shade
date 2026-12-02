@@ -33,6 +33,7 @@
 #include <reshade.hpp>
 
 #include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -63,6 +64,9 @@ namespace
 	// How long a finished update's result stays in the corner of the game.
 	constexpr ULONGLONG RESULT_SHOWN_MS = 8 * 1000;
 	constexpr ULONGLONG ERROR_SHOWN_MS = 15 * 1000;
+	// The longest line from lzshade that's kept; the rest of a longer one is
+	// dropped, so a hook printing without newlines can't use up memory.
+	constexpr size_t LINE_LIMIT = 16 * 1024;
 
 	HMODULE g_module = nullptr;
 	bool g_auto_update = true;
@@ -237,7 +241,10 @@ namespace
 		if (length == 0 || length >= ARRAYSIZE(path))
 			return {};
 		std::wstring dir = path;
-		dir.erase(dir.find_last_of(L"\\/"));
+		const size_t separator = dir.find_last_of(L"\\/");
+		if (separator == std::wstring::npos)
+			return {};
+		dir.erase(separator);
 		return dir;
 	}
 
@@ -252,9 +259,27 @@ namespace
 		return drive_c;
 	}
 
+	// One argument for a command line, quoted the way CommandLineToArgvW (and
+	// Wine, starting a Linux program) splits it again: backslashes are only
+	// special before a quote, so those, and any at the end, are doubled.
 	std::wstring quote(const std::wstring &arg)
 	{
-		return L"\"" + arg + L"\"";
+		std::wstring quoted = L"\"";
+		size_t backslashes = 0;
+		for (const wchar_t c : arg)
+		{
+			if (c == L'\\')
+			{
+				++backslashes;
+				continue;
+			}
+			quoted.append(c == L'"' ? backslashes * 2 + 1 : backslashes, L'\\');
+			backslashes = 0;
+			quoted += c;
+		}
+		quoted.append(backslashes * 2, L'\\');
+		quoted += L'"';
+		return quoted;
 	}
 
 	// How lzshade's output reaches the add-on and the add-on's answers reach
@@ -327,10 +352,19 @@ namespace
 		return false;
 	}
 
-	// Handles what lzshade sends until it's done, then shows the result.
-	void read_lines(channel &lzshade)
+	// Handles what lzshade sends until it's done. Returns the last line for
+	// people, which is lzshade's result.
+	std::string read_lines(channel &lzshade)
 	{
 		std::string pending, last_line;
+		// Dropping the rest of a line longer than LINE_LIMIT.
+		bool overlong = false;
+		const auto take = [&](std::string line) {
+			if (!line.empty() && line.back() == '\r')
+				line.pop_back();
+			if (!line.empty() && handle_line(lzshade, line))
+				last_line = std::move(line);
+		};
 		char buffer[4096];
 		int received = 0;
 		while ((received = lzshade.receive(buffer, sizeof(buffer))) > 0)
@@ -338,15 +372,30 @@ namespace
 			pending.append(buffer, received);
 			for (size_t end; (end = pending.find('\n')) != std::string::npos; pending.erase(0, end + 1))
 			{
-				std::string line = pending.substr(0, end);
-				if (!line.empty() && line.back() == '\r')
-					line.pop_back();
-				if (!line.empty() && handle_line(lzshade, line))
-					last_line = line;
+				if (overlong)
+					overlong = false;
+				else
+					take(pending.substr(0, end));
+			}
+			if (pending.size() > LINE_LIMIT)
+			{
+				if (!overlong)
+					take(pending.substr(0, LINE_LIMIT));
+				overlong = true;
+				pending.clear();
 			}
 		}
-		if (!pending.empty() && handle_line(lzshade, pending))
-			last_line = pending;
+		if (!pending.empty() && !overlong)
+			take(pending);
+		return last_line;
+	}
+
+	// Shows how the update went. `crash` says why lzshade stopped without
+	// giving a result of its own, if it did.
+	void report(std::string last_line, const std::string &crash)
+	{
+		if (!crash.empty() && !starts_with(last_line, "Update failed"))
+			last_line = "Update failed: " + crash;
 
 		set_status(last_line.empty() ? "Done." : last_line);
 		if (starts_with(last_line, "Update failed"))
@@ -446,7 +495,8 @@ namespace
 			return;
 		}
 		socket_channel lzshade(connection);
-		read_lines(lzshade);
+		// lzshade under Wine reports a crash on the connection itself.
+		report(read_lines(lzshade), {});
 		closesocket(connection);
 		WSACleanup();
 	}
@@ -456,6 +506,15 @@ namespace
 	void run_native(const std::string &command)
 	{
 		const std::wstring exe = widen(command);
+		// A relative name would be looked for in the game's working folder.
+		const bool absolute = (exe.size() >= 3 && exe[1] == L':' && (exe[2] == L'\\' || exe[2] == L'/')) ||
+			exe.rfind(L"\\\\", 0) == 0;
+		if (!absolute)
+		{
+			set_status("[LZSHADE] Command in ReShade.ini isn't a full path; run `lzshade install` again.");
+			log(reshade::log::level::error, "[LZSHADE] Command isn't an absolute path; skipping the update");
+			return;
+		}
 		const std::wstring game = module_dir();
 		if (game.empty())
 		{
@@ -488,8 +547,8 @@ namespace
 		// Pointer-aligned storage for the list.
 		std::vector<ULONG_PTR> list_storage(list_size / sizeof(ULONG_PTR) + 1);
 		auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(list_storage.data());
-		const bool limited = list_size != 0 &&
-			InitializeProcThreadAttributeList(list, 1, 0, &list_size) &&
+		const bool initialized = list_size != 0 && InitializeProcThreadAttributeList(list, 1, 0, &list_size);
+		const bool limited = initialized &&
 			UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, sizeof(inherited), nullptr, nullptr);
 
 		STARTUPINFOEXW startup = {};
@@ -507,7 +566,7 @@ namespace
 		const DWORD flags = CREATE_NO_WINDOW | (limited ? EXTENDED_STARTUPINFO_PRESENT : 0);
 		const BOOL started = CreateProcessW(exe.c_str(), command_line.data(), nullptr, nullptr, TRUE, flags, nullptr, nullptr, &startup.StartupInfo, &process);
 		const DWORD error = GetLastError();
-		if (limited)
+		if (initialized)
 			DeleteProcThreadAttributeList(list);
 		// lzshade has its own copies now; ours would keep the pipe open.
 		CloseHandle(lzshade_stdin);
@@ -522,10 +581,24 @@ namespace
 		CloseHandle(process.hThread);
 
 		pipe_channel lzshade(from_lzshade, to_lzshade);
-		read_lines(lzshade);
+		const std::string last_line = read_lines(lzshade);
 		CloseHandle(to_lzshade);
 		CloseHandle(from_lzshade);
+
+		// lzshade says why when it fails, and exits with 1. Any other failing
+		// exit (a crash, or a command line it didn't understand) said nothing
+		// useful, so its last line mustn't pass for a result.
+		std::string crash;
+		DWORD exit_code = 0;
+		if (WaitForSingleObject(process.hProcess, 5000) == WAIT_OBJECT_0 &&
+			GetExitCodeProcess(process.hProcess, &exit_code) && exit_code != 0 && exit_code != 1)
+		{
+			char code[16];
+			snprintf(code, sizeof(code), "0x%lX", static_cast<unsigned long>(exit_code));
+			crash = std::string("lzshade stopped unexpectedly (exit code ") + code + ")";
+		}
 		CloseHandle(process.hProcess);
+		report(last_line, crash);
 	}
 
 	// A Linux path (as lzshade on Linux writes it) means the Linux lzshade,
@@ -538,10 +611,25 @@ namespace
 			run_native(command);
 	}
 
-	DWORD WINAPI update_thread(LPVOID command)
+	DWORD WINAPI update_thread(LPVOID param)
 	{
-		run_update(*static_cast<std::string *>(command));
-		delete static_cast<std::string *>(command);
+		const std::unique_ptr<std::string> command(static_cast<std::string *>(param));
+		// An exception leaving this thread would end the game with it.
+		try
+		{
+			run_update(*command);
+		}
+		catch (...)
+		{
+			try
+			{
+				set_status("The update stopped on an internal error.");
+				log(reshade::log::level::error, "the update stopped on an internal error");
+			}
+			catch (...)
+			{
+			}
+		}
 		SetEvent(g_finished);
 		return 0;
 	}
@@ -563,6 +651,14 @@ namespace
 			log(reshade::log::level::warning, "no [LZSHADE] Command in ReShade.ini; skipping the update");
 			return;
 		}
+		// ReShade sets `size` to the value's full length; a cut-off path
+		// could name some other program.
+		if (size > sizeof(command))
+		{
+			set_status("[LZSHADE] Command in ReShade.ini is too long.");
+			log(reshade::log::level::error, "[LZSHADE] Command is too long; skipping the update");
+			return;
+		}
 
 		g_finished = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 		if (g_finished == nullptr)
@@ -571,13 +667,16 @@ namespace
 			return;
 		}
 		g_started = GetTickCount64();
-		const HANDLE worker = CreateThread(nullptr, 0, &update_thread, new std::string(command), 0, nullptr);
+		auto owned = std::make_unique<std::string>(command);
+		const HANDLE worker = CreateThread(nullptr, 0, &update_thread, owned.get(), 0, nullptr);
 		if (worker == nullptr)
 		{
 			set_status("Couldn't start the update.");
 			SetEvent(g_finished);
 			return;
 		}
+		// The thread owns it now.
+		owned.release();
 		CloseHandle(worker);
 	}
 
