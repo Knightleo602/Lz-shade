@@ -10,8 +10,10 @@
 #   3. a failed update lets the game go and says why
 #   4. an update still holds shaders when a throwaway device comes first
 #
-# Needs Wine, the mingw-w64 compiler, Python 3 and the network (to fetch
-# ReShade). Usage, from the repository:
+# Needs Wine, the mingw-w64 compiler and Python 3, and no network: ReShade
+# comes from a stand-in put in lzshade's cache, the pack's zips are made
+# locally, and lzshade's web requests go to a closed local port. Usage, from
+# the repository:
 #
 #   cargo build && addon/tests/run.sh [path/to/lzshade]
 #
@@ -103,7 +105,22 @@ with zipfile.ZipFile(sys.argv[1], "w") as z:
 EOF
 }
 make_pack 1.0
-"$lzshade" --game testgame install </dev/null
+# The ReShade DLL lzshade would download: only its version resource matters,
+# since the stand-in game loads the stand-in ReShade, not dxgi.dll.
+python3 -I - "$work/data/cache/ReShade64-6.8.0-Addon.dll" <<'EOF'
+import sys
+def utf16z(text):
+    return (text + "\0").encode("utf-16-le")
+with open(sys.argv[1], "wb") as dll:
+    dll.write(b"MZ" + bytes(62) + utf16z("ProductName") + utf16z("ReShade")
+              + utf16z("ProductVersion") + utf16z("6.8.0"))
+EOF
+# Keeps the test off the network: lzshade's HTTP client honours these, so a
+# request (like the check for a newer ReShade) fails at once.
+export https_proxy=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9
+export http_proxy=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9
+unset NO_PROXY no_proxy
+"$lzshade" --game testgame install --reshade-version 6.8.0 </dev/null
 
 run_game() {
 	(cd "$game/bin" && "$wine" ./host.exe 2 1000 0 "${1:-0}") >"$work/host.log" 2>&1 || fail "the stand-in game failed"

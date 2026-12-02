@@ -1,0 +1,85 @@
+name: Release build
+
+# Builds what a release ships and keeps it as this run's artifacts: a static
+# Linux binary (musl) and a Windows one, both cross-built on Linux, each
+# packaged with the README and licenses. CI runs this on every push, so the
+# release path is always tested; the Release workflow publishes its output.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            target: x86_64-unknown-linux-musl
+            platform: linux-x86_64
+            binary: lzshade
+          - name: Windows x86_64
+            target: x86_64-pc-windows-gnu
+            platform: windows-x86_64
+            binary: lzshade.exe
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      # Test stand-ins (the mocked downloads, the fake ReShade) must never
+      # reach a release. Their markers are only in test code; the add-on's
+      # strings are UTF-16, so both encodings are checked.
+      - name: Check no test code is bundled
+        env:
+          BINARY: target/${{ matrix.target }}/release/${{ matrix.binary }}
+        run: |
+          python3 - "$BINARY" <<'EOF'
+          import sys
+          data = open(sys.argv[1], "rb").read()
+          for marker in ("LZSHADE_TEST_", "fake_reshade", "gposingway-test.zip"):
+              for encoding in ("utf-8", "utf-16-le"):
+                  if marker.encode(encoding) in data:
+                      sys.exit(f"::error::{sys.argv[1]} contains test code ({marker})")
+          EOF
+
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+          BINARY: ${{ matrix.binary }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 |
+            python3 -c 'import json, sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+          dir=lzshade-$version-$PLATFORM
+          mkdir -p "dist/$dir/third-party"
+          cp "target/$TARGET/release/$BINARY" README.md LICENSE-MIT LICENSE-APACHE "dist/$dir/"
+          # The add-on built into lzshade uses these headers.
+          cp addon/third_party/reshade/LICENSE.md "dist/$dir/third-party/ReShade-LICENSE.md"
+          cp addon/third_party/imgui/LICENSE.txt "dist/$dir/third-party/DearImGui-LICENSE.txt"
+          cd dist
+          case $PLATFORM in
+          windows-*) zip -qr "$dir.zip" "$dir" ;;
+          *) tar -czf "$dir.tar.gz" "$dir" ;;
+          esac
+          rm -r "$dir"
+
+      - name: Keep the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: lzshade-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7

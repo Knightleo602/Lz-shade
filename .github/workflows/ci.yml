@@ -1,9 +1,15 @@
 name: CI
 
+# Each check is a job of its own, so the run's graph shows which one failed:
+# formatting, clippy and the tests on both systems run side by side, then
+# the release build once they pass. The tests are local only: nothing they
+# run touches the network (the built-in packs' check scripts run against a
+# saved copy of what they fetch). The Release workflow runs all of this too.
 on:
   push:
     branches: [master]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -12,41 +18,56 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  linux:
-    name: Linux
-    # 24.04's mingw-w64 builds the add-on's C++20.
+  fmt:
+    name: Format
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      - name: Install mingw-w64 (for the add-on) and musl (for release builds)
-        run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64 musl-tools
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt \
-            --target x86_64-unknown-linux-musl --target x86_64-pc-windows-gnu
-          rustup default stable
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
-      - name: Run the built-in packs' check scripts
-        run: cargo test --locked -- --ignored
-      - name: Build what a release ships
-        run: |
-          cargo build --release --locked --target x86_64-unknown-linux-musl
-          cargo build --release --locked --target x86_64-pc-windows-gnu
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: rustfmt
+          compilers: 'false'
+          cache: 'false'
+      - name: Check formatting
+        run: cargo fmt --check
 
-  windows:
-    name: Windows
-    # The runner ships mingw-w64 (C:\mingw64), so this builds the add-on on
-    # Windows too. The Windows release is still cross-built on Linux.
-    runs-on: windows-latest
+  clippy:
+    name: Clippy (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            runner: ubuntu-24.04
+          - name: Windows
+            runner: windows-latest
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy
-          rustup default stable
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
-      - name: Run the built-in packs' check scripts (PowerShell)
-        run: cargo test --locked -- --ignored
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: clippy
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+  test:
+    name: Test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            runner: ubuntu-24.04
+          - name: Windows
+            runner: windows-latest
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-rust
+      - name: Unit tests
+        run: cargo test --locked
+
+  build:
+    name: Release build
+    needs: [fmt, clippy, test]
+    uses: ./.github/workflows/build.yml
