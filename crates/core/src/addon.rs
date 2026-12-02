@@ -41,6 +41,14 @@ pub const EMBEDDED: Option<&[u8]> =
 #[cfg(not(lzshade_addon))]
 pub const EMBEDDED: Option<&[u8]> = None;
 
+/// The 32-bit add-on, which 32-bit ReShade loads, built when a 32-bit
+/// mingw-w64 compiler was found at build time.
+#[cfg(lzshade_addon32)]
+pub const EMBEDDED32: Option<&[u8]> =
+    Some(include_bytes!(concat!(env!("OUT_DIR"), "/lzshade.addon32")));
+#[cfg(not(lzshade_addon32))]
+pub const EMBEDDED32: Option<&[u8]> = None;
+
 /// Where the copy of lzshade that the add-on runs is kept.
 pub fn helper_path() -> Result<PathBuf> {
     Ok(paths::bin_dir()?.join(platform::BINARY_NAME))
@@ -183,10 +191,8 @@ fn write_ini(game_dir: &Path, text: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    #[cfg(lzshade_addon_version)]
-    fn the_add_on_carries_lzshades_version() {
-        let addon = EMBEDDED.unwrap();
+    #[cfg(any(lzshade_addon_version, lzshade_addon32_version))]
+    fn assert_carries_lzshades_version(addon: &[u8]) {
         assert_eq!(
             crate::pe::version_string(addon, "ProductVersion").as_deref(),
             Some(env!("CARGO_PKG_VERSION"))
@@ -195,6 +201,18 @@ mod tests {
             crate::pe::version_string(addon, "ProductName").as_deref(),
             Some("lzshade")
         );
+    }
+
+    #[test]
+    #[cfg(lzshade_addon_version)]
+    fn the_add_on_carries_lzshades_version() {
+        assert_carries_lzshades_version(EMBEDDED.unwrap());
+    }
+
+    #[test]
+    #[cfg(lzshade_addon32_version)]
+    fn the_32_bit_add_on_carries_lzshades_version() {
+        assert_carries_lzshades_version(EMBEDDED32.unwrap());
     }
 
     #[test]

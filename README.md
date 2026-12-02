@@ -492,15 +492,19 @@ cargo build --release
 ```
 
 The game-start add-on is Windows C++ code, built with the mingw-w64 cross
-compiler and embedded in the binary. Without mingw-w64, lzshade still builds,
-just without the add-on.
+compilers and embedded in the binary, once for 64-bit games and once for
+32-bit ones. Without a compiler, lzshade still builds, just without that
+add-on.
 
 ```bash
-sudo pacman -S mingw-w64-gcc      # Arch
-sudo apt install g++-mingw-w64-x86-64   # Debian, Ubuntu
+sudo pacman -S mingw-w64-gcc                               # Arch (both)
+sudo apt install g++-mingw-w64-x86-64 g++-mingw-w64-i686   # Debian, Ubuntu
 ```
 
-`LZSHADE_ADDON_CXX` points the build at another compiler.
+| Add-on | Compiler | Another compiler |
+|---|---|---|
+| `lzshade.addon64` | `x86_64-w64-mingw32-g++` | `LZSHADE_ADDON_CXX` |
+| `lzshade.addon32` | `i686-w64-mingw32-g++` | `LZSHADE_ADDON32_CXX` |
 
 Cross-compiling the Windows build from Linux:
 
@@ -512,7 +516,8 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 On Windows, `cargo build --release` works with Rust's own toolchain. The
 add-on needs MSYS2's mingw-w64 `g++`; set `LZSHADE_ADDON_CXX` if it isn't
-called `x86_64-w64-mingw32-g++`.
+called `x86_64-w64-mingw32-g++`. The 32-bit add-on needs MSYS2's 32-bit
+(mingw32) `g++`, named by `LZSHADE_ADDON32_CXX`.
 
 Release builds use fat LTO, one codegen unit, stripped symbols and
 `panic = "abort"` (see the workspace `Cargo.toml`). The add-on is linked with
