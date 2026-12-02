@@ -214,16 +214,18 @@ stands in for, as its 32 or 64-bit build:
   `syswow64` (`system32` in a 32-bit prefix), which lzshade doesn't install
   yet: `winetricks d3dcompiler_47` or, for a Proton game,
   `protontricks <app id> d3dcompiler_47` puts it there. Until then `install`
-  stops and says so, unless the file has `d3dcompiler: false`.
+  stops and says so, unless the file has `d3dcompiler: false`; updates carry
+  on without it and say so.
 - **Wine launch options.** Without an override, Wine loads its own
   `d3d9.dll` and `opengl32.dll` instead of the game folder's. lzshade doesn't
   edit the prefix's registry. `install`, `update` and `status` show the
   option to add, such as `WINEDLLOVERRIDES="opengl32=n,b" %command%` in
   Steam's launch options. None is shown when the prefix already prefers the
   native DLL (`winecfg`'s Libraries tab, for the game's exe or for all), or
-  for `d3d9.dll` under Proton, which sets DXVK's d3d9 native. Wine
-  development releases from 11.9 load a game-folder DLL that isn't
-  Microsoft's first anyway; the option does no harm there.
+  for `d3d9.dll` under Proton, which sets DXVK's d3d9 native.
+- **Another mod's DLL.** If the game folder has a DLL under ReShade's name
+  that isn't ReShade, `install` leaves it alone and stops. `install --force`
+  moves it into the backup and puts ReShade in its place.
 - **Vulkan** isn't supported. ReShade hooks Vulkan through a Vulkan layer
   registered in the Windows registry. Under Wine and Proton the game's Vulkan
   calls go to Linux's own Vulkan loader, which doesn't load Windows layers;
@@ -543,7 +545,8 @@ cargo build --release
 The game-start add-on is Windows C++ code, built with the mingw-w64 cross
 compilers and embedded in the binary, once for 64-bit games and once for
 32-bit ones. Without a compiler, lzshade still builds, just without that
-add-on.
+add-on. After installing the 32-bit compiler, `cargo clean -p lzshade-core`
+has the next build include its add-on.
 
 ```bash
 sudo pacman -S mingw-w64-gcc                               # Arch (both)

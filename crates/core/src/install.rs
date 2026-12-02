@@ -19,7 +19,7 @@ use std::thread;
 
 use anyhow::{Context, Result, bail};
 
-use crate::backups::Backup;
+use crate::backups::{self, Backup};
 use crate::game::{GameInstall, Source};
 use crate::games::IniSetting;
 use crate::hooks::{self, Hook};
@@ -272,8 +272,26 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
     // Refuses an API lzshade can't install ReShade for (Vulkan).
     let reshade_dll = renderer.reshade_dll()?;
 
+    // The record of an earlier install only counts for the DLL it was under.
+    let installed_before = installed_here && state.reshade_version.is_some();
+    let same_dll = state.reshade_dll_name().eq_ignore_ascii_case(reshade_dll);
+    let reshade_found = reshade::installed(&game_dir, reshade_dll)?;
+    // Another mod's DLL (DXVK's, say) where ReShade would go stays unless
+    // asked: even moved to the backup, the game could stop working without
+    // it. Where lzshade's own ReShade was, an update puts it back.
+    if reshade_found == Installed::Other && !(installed_before && same_dll) && !options.force {
+        bail!(
+            "{} in {} isn't ReShade, so lzshade leaves it alone; `lzshade install --force` \
+             moves it into {} and puts ReShade in its place",
+            reshade_dll,
+            game_dir.display(),
+            backups::DIR
+        );
+    }
+
     let manages_d3dcompiler = install.manages_d3dcompiler(renderer.api);
-    let d3dcompiler = if manages_d3dcompiler {
+    let mut notes = Vec::new();
+    let mut d3dcompiler = if manages_d3dcompiler {
         d3dcompiler_action(
             d3dcompiler::status(install, bits).context("checking d3dcompiler_47.dll")?,
             // lzshade records the 64-bit DLL only, the one it installs.
@@ -291,7 +309,14 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
             bail!("{} doesn't exist; {}", dir.display(), install.prefix_hint());
         }
         if !d3dcompiler::can_install(bits) {
-            bail!(d3dcompiler::no_32_bit_download(&dir, &install.config_file));
+            let why = d3dcompiler::no_32_bit_download(&dir, &install.config_file);
+            // An install stops here; an update (Wine having reset the DLL,
+            // say) carries on with everything else.
+            if options.reshade != ReshadeChoice::AsBefore {
+                bail!(why);
+            }
+            d3dcompiler = Action::Keep;
+            notes.push(format!("{why}."));
         }
     }
 
@@ -357,7 +382,6 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
         }
     };
 
-    let mut notes = Vec::new();
     if reshade_pinned
         && reshade::is_older(&reshade_version, addon::MIN_RESHADE)
         && addon::updates_at_game_start(&game_dir, bits)
@@ -369,10 +393,6 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
         ));
     }
 
-    // The record of an earlier install only counts for the DLL it was under.
-    let installed_before = installed_here && state.reshade_version.is_some();
-    let same_dll = state.reshade_dll_name().eq_ignore_ascii_case(reshade_dll);
-    let reshade_found = reshade::installed(&game_dir, reshade_dll)?;
     let reshade = reshade_action(
         &reshade_found,
         &reshade_version,

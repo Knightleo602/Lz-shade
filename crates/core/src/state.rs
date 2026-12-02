@@ -66,9 +66,13 @@ struct StateFile {
 impl State {
     /// The name ReShade's DLL went into the game folder under. Records from
     /// before lzshade knew other graphics APIs don't say, and mean
-    /// `dxgi.dll`.
+    /// `dxgi.dll`, as does a name that isn't one of ReShade's: the record
+    /// is only trusted to pick a file in the game folder that ReShade uses.
     pub fn reshade_dll_name(&self) -> &str {
-        self.reshade_dll.as_deref().unwrap_or(LEGACY_RESHADE_DLL)
+        self.reshade_dll
+            .as_deref()
+            .filter(|name| GraphicsApi::from_reshade_dll(name).is_some())
+            .unwrap_or(LEGACY_RESHADE_DLL)
     }
 
     /// Whether ReShade went in as 32 or 64-bit. Records from before lzshade
