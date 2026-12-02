@@ -161,7 +161,7 @@ keys as the top of the file, and on that system its values win:
 | Key | How a block's value combines with the top-level one |
 |---|---|
 | `hooks`, `reshade_ini` | Merged key by key: the block replaces only the hooks or settings it names |
-| `locate` | Merged key by key, except that a way of finding the game (`steam`, `install_dir`, `script`) replaces the top-level way rather than adding a second |
+| `locate` | A block that sets a way of finding the game (`steam`, `install_dir`, `script`) replaces the whole `locate`, its `prefix` included; a block that sets only `prefix` changes just that |
 | Everything else (`name`, `exe`, `packs`, `repos`, `shell`, ...) | Replaced whole; lists are not combined |
 
 ```yaml
@@ -405,7 +405,7 @@ the first time, and left in place for an older lzshade copy the add-on may
 still run.
 
 Game files from before games listed their packs are given a `packs:` list
-the first time they're read, naming the packs they were getting: each pack
+once, the first time they're read after upgrading, naming the packs they were getting: each pack
 that suits the game, less any in `skip_packs`, which goes. An old
 `gposingway: true` becomes `packs: [gposingway]`, and `false` becomes
 `packs: []`.

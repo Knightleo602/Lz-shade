@@ -180,6 +180,8 @@ pub fn detect_game(config: &GameConfig, overrides: &Overrides) -> Result<GameIns
             (found.source, game_dir, prefix)
         }
     };
+    // Games on Windows don't run in a Wine prefix, whatever was given.
+    let prefix = prefix.filter(|_| platform::GAMES_RUN_IN_WINE);
 
     let packs::Loaded { packs, broken } = packs::for_game(config)?;
     let pack_errors = broken.into_values().collect();
