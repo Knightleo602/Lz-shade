@@ -66,15 +66,17 @@ fn print_summary(summary: &Summary, plan: &uninstall::Plan, install: &GameInstal
         if plan.foreign_dxgi {
             row("dxgi.dll", "left alone: it isn't ReShade");
         }
-        row(
-            "d3dcompiler_47",
-            match summary.d3dcompiler {
-                Removal::RestoredWine => "Wine's copy restored",
-                Removal::Removed => "lzshade's copy removed",
-                Removal::LeftAlone => "left as it is (lzshade didn't install it)",
-                Removal::BackupMissing => "left as it is: the backup of Wine's copy is missing",
-            },
-        );
+        if install.prefix.is_some() {
+            row(
+                "d3dcompiler_47",
+                match summary.d3dcompiler {
+                    Removal::RestoredWine => "Wine's copy restored",
+                    Removal::Removed => "lzshade's copy removed",
+                    Removal::LeftAlone => "left as it is (lzshade didn't install it)",
+                    Removal::BackupMissing => "left as it is: the backup of Wine's copy is missing",
+                },
+            );
+        }
     }
     for dir in &plan.purge_dirs {
         row("deleted", &dir.display().to_string());

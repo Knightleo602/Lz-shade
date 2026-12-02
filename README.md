@@ -123,7 +123,8 @@ locate:                           # exactly one of steam, install_dir, script
   # script: |                       must print install_dir=... and prefix=...
   # prefix: ~/Games/some-game/pfx   overrides the prefix found by the others
 
-d3dcompiler: true                 # put the native d3dcompiler_47.dll in the prefix (default)
+d3dcompiler: true                 # Linux only: put the native d3dcompiler_47.dll in the
+                                  # Wine prefix (default)
 packs: [gposingway]               # shader packs this game gets, by name
 
 repos:                            # GitHub shader repositories

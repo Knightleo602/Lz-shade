@@ -29,19 +29,22 @@ pub fn run(overrides: &Overrides, force: bool, reshade_version: Option<String>) 
 
 /// What an update is about to do, one row per part.
 pub fn print_plan(plan: &Plan) {
-    row(
-        "d3dcompiler_47",
-        match plan.d3dcompiler {
-            _ if !platform::GAMES_RUN_IN_WINE => "Windows' own",
-            _ if !plan.manages_d3dcompiler => "left alone (the game's file turns this off)",
-            Action::Keep if plan.other_prefix => {
-                "left alone: lzshade installed into another Wine prefix"
-            }
-            Action::Keep => "native DLL in place",
-            Action::Repair => "replaced since the last install; will reinstall the native DLL",
-            _ => "will install the native DLL",
-        },
-    );
+    // d3dcompiler_47 is only lzshade's business in a Wine prefix; Windows
+    // ships its own.
+    if platform::GAMES_RUN_IN_WINE {
+        row(
+            "d3dcompiler_47",
+            match plan.d3dcompiler {
+                _ if !plan.manages_d3dcompiler => "left alone (the game's file turns this off)",
+                Action::Keep if plan.other_prefix => {
+                    "left alone: lzshade installed into another Wine prefix"
+                }
+                Action::Keep => "native DLL in place",
+                Action::Repair => "replaced since the last install; will reinstall the native DLL",
+                _ => "will install the native DLL",
+            },
+        );
+    }
 
     let version = &plan.reshade_version;
     let reshade = describe(
@@ -167,23 +170,26 @@ fn print_summary(plan: &Plan, summary: &Summary, install: &GameInstall) {
             format!("{} (already up to date{pinned})", plan.reshade_version)
         },
     );
-    row(
-        "d3dcompiler_47",
-        &match &summary.d3dcompiler {
-            _ if install.prefix.is_none() => "Windows' own".to_owned(),
-            _ if !install.d3dcompiler => "left to the game (its file turns this off)".to_owned(),
-            d3dcompiler::Outcome::AlreadyNative => "native DLL already in place".to_owned(),
-            d3dcompiler::Outcome::Installed { backup: None } => {
-                "native DLL installed in system32".to_owned()
-            }
-            d3dcompiler::Outcome::Installed {
-                backup: Some(backup),
-            } => format!(
-                "native DLL installed; Wine's copy saved to {}",
-                backup.display()
-            ),
-        },
-    );
+    if install.prefix.is_some() {
+        row(
+            "d3dcompiler_47",
+            &match &summary.d3dcompiler {
+                _ if !install.d3dcompiler => {
+                    "left to the game (its file turns this off)".to_owned()
+                }
+                d3dcompiler::Outcome::AlreadyNative => "native DLL already in place".to_owned(),
+                d3dcompiler::Outcome::Installed { backup: None } => {
+                    "native DLL installed in system32".to_owned()
+                }
+                d3dcompiler::Outcome::Installed {
+                    backup: Some(backup),
+                } => format!(
+                    "native DLL installed; Wine's copy saved to {}",
+                    backup.display()
+                ),
+            },
+        );
+    }
     for pack in &plan.packs {
         let installed = summary
             .packs_installed
