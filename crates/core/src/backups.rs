@@ -187,7 +187,8 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn read(path: PathBuf) -> Self {
+    /// The backup at `path`, or `None` if it has no readable manifest.
+    fn read(path: PathBuf) -> Option<Self> {
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -199,31 +200,15 @@ impl Entry {
             .unwrap_or(0);
         let manifest = fs::read_to_string(path.join(MANIFEST))
             .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_else(|| Manifest {
-                // From before backups recorded what they hold: everything in
-                // them replaced the game folder's own whole.
-                whole: fs::read_dir(&path)
-                    .map(|entries| {
-                        let mut names: Vec<String> = entries
-                            .flatten()
-                            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                            .filter(|name| name != MANIFEST)
-                            .collect();
-                        names.sort();
-                        names
-                    })
-                    .unwrap_or_default(),
-                ..Manifest::default()
-            });
+            .and_then(|text| serde_json::from_str(&text).ok())?;
         let size = fsutil::dir_size(&path);
-        Self {
+        Some(Self {
             name,
             path,
             created,
             manifest,
             size,
-        }
+        })
     }
 }
 
@@ -231,7 +216,7 @@ impl Entry {
 pub fn list(game_dir: &Path) -> Result<Vec<Entry>> {
     let mut entries: Vec<Entry> = folders(&game_dir.join(DIR))?
         .into_iter()
-        .map(Entry::read)
+        .filter_map(Entry::read)
         .collect();
     entries.reverse();
     Ok(entries)
@@ -454,17 +439,13 @@ mod tests {
     }
 
     #[test]
-    fn reads_backups_from_before_manifests() {
-        let dir = temp_dir("legacy");
-        let old = dir.join(DIR).join("1795577968-942536687");
-        fs::create_dir_all(old.join("reshade-shaders")).unwrap();
-        fs::write(old.join("dxgi.dll"), "old").unwrap();
-        let entries = list(&dir).unwrap();
-        assert_eq!(entries[0].manifest.whole, ["dxgi.dll", "reshade-shaders"]);
-        assert_eq!(entries[0].created, 1_795_577_968);
-        restore(&dir, None).unwrap();
-        assert!(dir.join("reshade-shaders").is_dir());
-        assert_eq!(fs::read_to_string(dir.join("dxgi.dll")).unwrap(), "old");
+    fn lists_only_backups_with_a_manifest() {
+        let dir = temp_dir("unlisted");
+        let unknown = dir.join(DIR).join("1795577968-942536687");
+        fs::create_dir_all(&unknown).unwrap();
+        fs::write(unknown.join("dxgi.dll"), "old").unwrap();
+        assert!(list(&dir).unwrap().is_empty());
+        assert!(restore(&dir, None).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

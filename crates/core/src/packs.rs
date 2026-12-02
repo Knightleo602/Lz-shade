@@ -399,12 +399,7 @@ pub fn suggested(game: &GameConfig) -> Result<Vec<String>> {
 
 /// [`suggested`] among `packs`, for a game known by its id, exe name and
 /// Steam app id.
-pub(crate) fn suggested_from(
-    packs: &[Pack],
-    id: &str,
-    exe_name: &str,
-    steam: Option<u32>,
-) -> Vec<String> {
+fn suggested_from(packs: &[Pack], id: &str, exe_name: &str, steam: Option<u32>) -> Vec<String> {
     packs
         .iter()
         .filter(|pack| pack.games.matches_parts(id, exe_name, steam))

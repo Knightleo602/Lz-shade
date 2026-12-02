@@ -461,18 +461,6 @@ for example to try things against a fake game folder (`--game-path`,
 `--prefix`) without touching your real setup. A purge only deletes the files
 lzshade created there, and removes the folder only if it ends up empty.
 
-### Upgrading from older versions
-
-Older settings files (`games.json`, `repos.json`) are copied into game files
-the first time, and left in place for an older lzshade copy the add-on may
-still run.
-
-Game files from before games listed their packs are given a `packs:` list
-once, the first time they're read after upgrading, naming the packs they
-were getting: each pack that suits the game, less any in `skip_packs`, which
-goes. The `gposingway: true` of the first versions, which looked after one
-game only, becomes `packs: [gposingway]`, and `false` becomes `packs: []`.
-
 ## Windows
 
 lzshade runs on Windows with the same commands and game files; a file's
