@@ -101,7 +101,7 @@ pub struct Plan {
     pub reshade_ini: Vec<IniSetting>,
     /// Things to know that don't stop the plan, one sentence each.
     pub notes: Vec<String>,
-    /// Pack files that couldn't be read (see [`GameInstall::pack_errors`]).
+    /// Listed packs that can't be used (see [`GameInstall::pack_errors`]).
     pub pack_errors: Vec<String>,
 }
 

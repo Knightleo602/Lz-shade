@@ -1,39 +1,159 @@
 //! `lzshade game add|remove|list`.
 
-use anyhow::{Result, bail};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
 use lzshade_core::game::{self, Overrides};
-use lzshade_core::games::{self, GameConfig, Games, GraphicsApi};
-use lzshade_core::packs;
+use lzshade_core::games::{self, GameConfig, Games, GraphicsApi, Location};
+use lzshade_core::platform::{self, Os};
 use lzshade_core::state::State;
 use lzshade_core::steam::{self, SteamGame};
+use lzshade_core::{fsutil, packs};
 
 use crate::cli::GameCommand;
 use crate::output::{command_for, row};
 
-pub fn run(command: GameCommand) -> Result<()> {
+pub fn run(command: GameCommand, overrides: &Overrides) -> Result<()> {
     match command {
         GameCommand::Add {
             id,
-            steam: Some(query),
+            steam,
             exe,
             name,
-        } => add_from_steam(&id, &query, exe, name.as_deref()),
-        GameCommand::Add {
-            id, steam: None, ..
-        } => add_from_template(&id),
+        } => add(id.as_deref(), steam.as_deref(), exe, name, overrides),
         GameCommand::Remove { id } => remove(&id),
         GameCommand::List => list(),
     }
 }
 
+/// A game being added at a place lzshade was told about.
+struct Found {
+    location: Location,
+    /// Its exe, relative to its install folder.
+    exe: PathBuf,
+    api: GraphicsApi,
+    name: String,
+    steam: Option<SteamGame>,
+}
+
+/// `game add`: needs an id lzshade ships a file for, or a place (a folder
+/// or a Steam game), or both, which puts that game's file at that place.
+fn add(
+    id: Option<&str>,
+    steam: Option<&str>,
+    exe: Option<PathBuf>,
+    name: Option<String>,
+    overrides: &Overrides,
+) -> Result<()> {
+    let folder = overrides.game_path.as_deref();
+    if folder.is_some() && steam.is_some() {
+        bail!("pass --game-path or --steam, not both");
+    }
+    if overrides.prefix.is_some() && folder.is_none() {
+        bail!("--prefix goes with --game-path");
+    }
+    let template = match id {
+        Some(id) => games::template(id)
+            .map(|text| {
+                Ok::<_, anyhow::Error>((text, GameConfig::parse(id, &games::file_path(id)?, text)?))
+            })
+            .transpose()?,
+        None => None,
+    };
+    if let (Some(id), Some(_), true) = (id, &template, exe.is_some() || name.is_some()) {
+        bail!(
+            "{id}'s ready-made file names its exe and name already; change them in the file \
+             once it's added"
+        );
+    }
+    if folder.is_none() && steam.is_none() && (exe.is_some() || name.is_some()) {
+        bail!("--exe and --name go with --game-path or --steam");
+    }
+    let template_exe = template.as_ref().map(|(_, config)| config.exe.clone());
+
+    let found = match (folder, steam) {
+        (Some(folder), _) => {
+            in_folder(folder, overrides.prefix.as_deref(), template_exe, exe, name)?
+        }
+        (None, Some(query)) => on_steam(query, template_exe, exe, name)?,
+        (None, None) => {
+            let Some(id) = id else {
+                bail!(
+                    "say which game: an id lzshade has a file for ({}), --game-path <folder>, \
+                     or --steam <app>",
+                    shipped().join(", ")
+                );
+            };
+            return add_from_template(id);
+        }
+    };
+
+    let id = match id {
+        Some(id) => id.to_owned(),
+        None => games::id_from_name(&found.name).with_context(|| {
+            format!(
+                "couldn't make an id from {:?}; pass one, like `lzshade game add mygame ...`",
+                found.name
+            )
+        })?,
+    };
+    let text = match &template {
+        Some((text, _)) => {
+            let text = games::with_location(text, Os::CURRENT, &found.location);
+            let placed = GameConfig::parse(&id, &games::file_path(&id)?, &text)?;
+            let expected = match &found.location {
+                Location::Steam(app_id) => placed.locate.steam == Some(*app_id),
+                Location::Folder { install_dir, .. } => {
+                    placed.locate.install_dir.as_deref() == Some(install_dir.as_path())
+                }
+            };
+            if !expected {
+                bail!("couldn't write where the game is into {id}'s file; add it without the id");
+            }
+            text
+        }
+        None => {
+            // The file lists the packs that suit the game. A game that gets
+            // one starts on that alone: packs like gposingway bring
+            // ReShade's standard effects, and the repo would load them a
+            // second time.
+            let draft = games::new_file(&found.name, &found.exe, &found.location, &[], &[]);
+            let suggested =
+                packs::suggested(&GameConfig::parse(&id, &games::file_path(&id)?, &draft)?)?;
+            let repos = if suggested.is_empty() {
+                games::standard_repos()
+            } else {
+                Vec::new()
+            };
+            games::new_file(&found.name, &found.exe, &found.location, &suggested, &repos)
+        }
+    };
+    let config = games::create(&id, &text)?;
+
+    println!("Added {} as {id}.", config.name);
+    describe_new(&config, found.steam.as_ref());
+    if found.api == GraphicsApi::Unknown {
+        println!();
+        println!(
+            "Its exe doesn't import Direct3D itself, so lzshade can't tell which graphics API \
+             it uses. ReShade goes in as dxgi.dll, which works for Direct3D 10, 11 and 12."
+        );
+    }
+    Ok(())
+}
+
+/// The ids lzshade ships a file for.
+fn shipped() -> Vec<&'static str> {
+    games::TEMPLATES.iter().map(|(name, _)| *name).collect()
+}
+
 /// `game add <id>`: copies the file lzshade ships for that game.
 fn add_from_template(id: &str) -> Result<()> {
     let Some(text) = games::template(id) else {
-        let shipped: Vec<&str> = games::TEMPLATES.iter().map(|(name, _)| *name).collect();
         bail!(
-            "lzshade has no ready-made file for {id:?} (it has: {}); pass --steam <app> to add \
-             a Steam game, or write {} yourself",
-            shipped.join(", "),
+            "lzshade has no ready-made file for {id:?} (it has: {}); add it with \
+             --game-path <folder> or --steam <app>, or write {} yourself",
+            shipped().join(", "),
             games::file_path(id)?.display()
         );
     };
@@ -43,13 +163,96 @@ fn add_from_template(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// `game add <id> --steam <app>`: writes a file for a Steam game.
-fn add_from_steam(
-    id: &str,
+/// A game in a folder: its exe is the ready-made file's (`template_exe`),
+/// `--exe`, or found by the graphics API it imports. On Linux its Wine
+/// prefix is `--prefix`, or the one the folder is in.
+fn in_folder(
+    folder: &Path,
+    prefix: Option<&Path>,
+    template_exe: Option<PathBuf>,
+    exe: Option<PathBuf>,
+    name: Option<String>,
+) -> Result<Found> {
+    let folder =
+        std::path::absolute(folder).with_context(|| format!("reading {}", folder.display()))?;
+    if !folder.is_dir() {
+        bail!("{} isn't a folder", folder.display());
+    }
+    let (install_dir, (exe, api)) = match (exe, template_exe) {
+        (Some(exe), _) => (folder.clone(), games::check_exe(&folder, &exe)?),
+        (None, Some(exe)) => {
+            let dir = games::install_dir_for(&folder, &exe)?;
+            let checked = games::check_exe(&dir, &exe)?;
+            (dir, checked)
+        }
+        (None, None) => (
+            folder.clone(),
+            (games::find_exe(&folder)?, GraphicsApi::Dxgi),
+        ),
+    };
+
+    let prefix = if platform::GAMES_RUN_IN_WINE {
+        let prefix = match prefix {
+            Some(prefix) => std::path::absolute(prefix)
+                .with_context(|| format!("reading {}", prefix.display()))?,
+            None => games::prefix_around(&install_dir).with_context(|| {
+                format!(
+                    "couldn't tell which Wine prefix {} runs in; pass --prefix <folder> \
+                     (the folder holding drive_c)",
+                    install_dir.display()
+                )
+            })?,
+        };
+        if !prefix.join("drive_c").is_dir() {
+            bail!(
+                "{} isn't a Wine prefix: it has no drive_c folder",
+                prefix.display()
+            );
+        }
+        Some(prefix)
+    } else {
+        if prefix.is_some() {
+            bail!("games on Windows don't run in a Wine prefix; leave out --prefix");
+        }
+        None
+    };
+
+    let games = Games::load()?;
+    if let Some(other) = games.games.values().find(|config| {
+        config
+            .locate
+            .install_dir
+            .as_deref()
+            .is_some_and(|dir| fsutil::same_path(dir, &install_dir))
+    }) {
+        bail!("{} is already added as {}", install_dir.display(), other.id);
+    }
+    let name = name.unwrap_or_else(|| {
+        install_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    });
+    Ok(Found {
+        location: Location::Folder {
+            install_dir,
+            prefix,
+        },
+        exe,
+        api,
+        name,
+        steam: None,
+    })
+}
+
+/// A Steam game: its exe is the ready-made file's (`template_exe`), `--exe`,
+/// or found by the graphics API it imports.
+fn on_steam(
     query: &str,
-    exe: Option<std::path::PathBuf>,
-    name: Option<&str>,
-) -> Result<()> {
+    template_exe: Option<PathBuf>,
+    exe: Option<PathBuf>,
+    name: Option<String>,
+) -> Result<Found> {
     let game = find_steam_game(query)?;
     let games = Games::load()?;
     if let Some(other) = games
@@ -59,31 +262,17 @@ fn add_from_steam(
     {
         bail!("{} is already added as {}", game.name, other.id);
     }
-    let (exe, api) = match exe {
-        Some(exe) => games::check_exe(&game, &exe)?,
-        None => (games::find_exe(&game)?, GraphicsApi::Dxgi),
+    let (exe, api) = match exe.or(template_exe) {
+        Some(exe) => games::check_exe(&game.install_dir, &exe)?,
+        None => (games::find_exe(&game.install_dir)?, GraphicsApi::Dxgi),
     };
-    let name = name.unwrap_or(&game.name);
-    // A game that gets a shader pack starts on that alone: packs like
-    // gposingway bring ReShade's standard effects, and the repo would load
-    // them a second time.
-    let mut text = games::steam_file(name, game.app_id, &exe, &games::standard_repos());
-    let draft = GameConfig::parse(id, &games::file_path(id)?, &text)?;
-    if !packs::for_game(&draft)?.packs.is_empty() {
-        text = games::steam_file(name, game.app_id, &exe, &[]);
-    }
-    let config = games::create(id, &text)?;
-
-    println!("Added {} as {id}.", config.name);
-    describe_new(&config, Some(&game));
-    if api == GraphicsApi::Unknown {
-        println!();
-        println!(
-            "Its exe doesn't import Direct3D itself, so lzshade can't tell which graphics API \
-             it uses. ReShade goes in as dxgi.dll, which works for Direct3D 10, 11 and 12."
-        );
-    }
-    Ok(())
+    Ok(Found {
+        location: Location::Steam(game.app_id),
+        exe,
+        api,
+        name: name.unwrap_or_else(|| game.name.clone()),
+        steam: Some(game),
+    })
 }
 
 fn find_steam_game(query: &str) -> Result<SteamGame> {
@@ -131,13 +320,10 @@ fn describe_new(config: &GameConfig, steam_game: Option<&SteamGame>) {
     match packs::for_game(config) {
         Ok(found) => {
             for pack in found.packs {
-                row(
-                    "shaders",
-                    &format!("{} (pack, found for this game)", pack.name),
-                );
+                row("shaders", &format!("{} (pack)", pack.name));
             }
-            for error in found.broken {
-                row("pack file", &format!("couldn't be read: {error}"));
+            for error in found.broken.values() {
+                row("pack", &format!("can't be used: {error}"));
             }
         }
         Err(err) => row("packs", &format!("couldn't be read: {err:#}")),

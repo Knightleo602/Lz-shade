@@ -92,10 +92,7 @@ pub fn print_plan(plan: &Plan) {
         row("note", note);
     }
     for error in &plan.pack_errors {
-        row(
-            "pack file",
-            &format!("couldn't be read, so it's left out: {error}"),
-        );
+        row("pack", &format!("left out: {error}"));
     }
     if !plan.search_paths.is_empty() {
         row(

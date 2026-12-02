@@ -32,9 +32,12 @@ pub enum Command {
     ///
     /// Each game has a YAML file in ~/.config/lzshade/games/ saying how to
     /// find it and what it gets: shader packs and repos, ReShade.ini
-    /// settings, and scripts run around updates and as the game starts. `game add ffxiv` copies the file lzshade ships
-    /// for FFXIV, and `game add <id> --steam <app>` writes one for a Steam
-    /// game.
+    /// settings, and scripts run around updates and as the game starts.
+    ///
+    /// `game add ffxiv` copies the file lzshade ships for FFXIV.
+    /// `game add --game-path <folder>` or `game add --steam <app>` writes one
+    /// for any game, and with an id like `ffxiv` as well, uses that game's
+    /// file at that place.
     Game {
         #[command(subcommand)]
         command: GameCommand,
@@ -125,23 +128,28 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum GameCommand {
-    /// Add a game, from a file lzshade ships (`ffxiv`) or from Steam
+    /// Add a game: by an id lzshade ships a file for (`ffxiv`), from a
+    /// folder (`--game-path`, with `--prefix` on Linux), or from Steam
+    /// (`--steam`); an id with a folder or Steam uses that game's file there
     Add {
-        /// A short name for it on the command line, such as `relink`; also
-        /// the name of its file
-        id: String,
+        /// A short name for it on the command line, such as `relink`, and
+        /// its file's name. An id lzshade ships a file for (`ffxiv`) uses
+        /// that file. Optional with --game-path or --steam (default: made
+        /// from the game's name)
+        id: Option<String>,
 
         /// Its Steam app id, or part of its name as Steam shows it
         #[arg(long, value_name = "APP")]
         steam: Option<String>,
 
         /// The game's exe, relative to its folder (default: the one that
-        /// uses Direct3D 10–12)
-        #[arg(long, value_name = "PATH", requires = "steam")]
+        /// uses Direct3D 10–12); with --game-path or --steam
+        #[arg(long, value_name = "PATH")]
         exe: Option<PathBuf>,
 
-        /// What to call it in messages (default: its name on Steam)
-        #[arg(long, requires = "steam")]
+        /// What to call it in messages (default: its name on Steam, or its
+        /// folder's name); with --game-path or --steam
+        #[arg(long)]
         name: Option<String>,
     },
     /// Stop looking after a game and delete its file (uninstall from it first)

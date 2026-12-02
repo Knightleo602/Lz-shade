@@ -35,9 +35,12 @@ there are releases. To build it yourself, see [Build](#build).
 lzshade game add ffxiv
 lzshade install
 
-# Any Steam game running under Proton
-lzshade game add relink --steam "Granblue Fantasy"
-lzshade --game relink install
+# Any Steam game running under Proton (the id is made from its name)
+lzshade game add --steam "Granblue Fantasy"
+lzshade --game granblue-fantasy-relink install
+
+# FFXIV installed somewhere lzshade doesn't look, like a Lutris prefix
+lzshade game add ffxiv --game-path "/path/to/FINAL FANTASY XIV - A Realm Reborn"
 ```
 
 After that, starting the game is enough: the add-on checks for updates each
@@ -63,7 +66,7 @@ Options for any command:
 | Option | Meaning |
 |---|---|
 | `-g, --game <id>` (or `LZSHADE_GAME`) | Which game. Not needed with only one game. Without it, `status` and `update` cover every installed game. |
-| `--game-path <path>` | Use this game folder instead of the one the game's file finds |
+| `--game-path <path>` | Use this game folder instead of the one the game's file finds (with `game add`: where the new game is) |
 | `--prefix <path>` | Use this Wine prefix instead of the one the game's file finds |
 
 ## Games
@@ -72,21 +75,39 @@ Each game has one file, `<id>.yaml`, in lzshade's games folder
 (`~/.config/lzshade/games/` on Linux). The id is the file name and what
 `--game` takes.
 
-| How to add a game | Command |
+`game add` takes an id, a place, or both:
+
+| To add | Command |
 |---|---|
-| FFXIV | `lzshade game add ffxiv` |
-| A Steam game | `lzshade game add <id> --steam <app id or name>` |
-| Anything else | Write the file by hand |
+| FFXIV, found by its own file | `lzshade game add ffxiv` |
+| A Steam game | `lzshade game add [<id>] --steam <app id or name>` |
+| A game in a folder | `lzshade game add [<id>] --game-path <folder> [--prefix <folder>]` |
+| FFXIV in a folder, or on Steam | `lzshade game add ffxiv --game-path <folder>` (or `--steam 39210`) |
 
-FFXIV's file ([`games/ffxiv.yaml`](games/ffxiv.yaml)) finds the game through
-XIVLauncher.Core's `launcher.ini`: native, Flatpak, or Steam with XLM.
+- **An id** names a ready-made file lzshade ships (`ffxiv`), which knows the
+  game: its exe, its packs, and how to find it. Without a place, that file
+  finds the game itself: FFXIV's ([`games/ffxiv.yaml`](games/ffxiv.yaml))
+  reads XIVLauncher.Core's `launcher.ini` on Linux (native, Flatpak, or Steam
+  with XLM), and XIVLauncher's config or the usual install folders on
+  Windows.
+- **A place** says where the game is. `--steam` finds it through Steam's
+  library files. `--game-path` takes the install folder or the folder holding
+  the exe. On Linux the Wine prefix comes from `--prefix`, or from the folder
+  itself when the game sits inside a prefix's `drive_c` (Lutris, Bottles,
+  Proton).
+- **Both** use the ready-made file with your place: it's written into this
+  system's block (`linux:` or `windows:`), and the rest of the file, the other
+  system's block included, stays as it is.
+- **The id is optional** with a place: without one, it's made from the game's
+  name (`granblue-fantasy-relink`). Give one to pick a shorter name.
 
-`game add --steam` finds the game through Steam's library files and picks the
-exe that imports Direct3D 10, 11 or 12 (`--exe` overrides that). It starts the
-game on ReShade's standard effects
-([crosire/reshade-shaders](https://github.com/crosire/reshade-shaders)),
-unless a shader pack already covers the game. Proton already prefers a native
-`dxgi.dll`, so no launch options are needed.
+Without a ready-made file, lzshade picks the exe that imports Direct3D 10, 11
+or 12, skipping launchers, updaters and crash reporters (`--exe` picks
+another; `--name` sets the name). The game starts on the shader packs that
+suit it (see [Shader packs](#shader-packs)), or on ReShade's standard effects
+([crosire/reshade-shaders](https://github.com/crosire/reshade-shaders)) if
+none do. Proton already prefers a native `dxgi.dll`, so no launch options are
+needed.
 
 `lzshade game remove <id>` deletes a game's file once it's uninstalled.
 
@@ -103,7 +124,7 @@ locate:                           # exactly one of steam, install_dir, script
   # prefix: ~/Games/some-game/pfx   overrides the prefix found by the others
 
 d3dcompiler: true                 # put the native d3dcompiler_47.dll in the prefix (default)
-skip_packs: [gposingway]          # packs this game shouldn't get
+packs: [gposingway]               # shader packs this game gets, by name
 
 repos:                            # GitHub shader repositories
   - crosire/reshade-shaders
@@ -123,10 +144,46 @@ hooks:                            # scripts, run in the game folder
 
 shell: [bash, -c]                 # runs the scripts, script last
                                   # (default: sh -c; PowerShell on Windows)
+
+linux: ...                        # overrides for Linux (see below)
+windows: ...                      # overrides for Windows
 ```
 
 Unknown keys are errors, reported with their line, so typos don't go
 unnoticed.
+
+### Per-system settings
+
+One file can serve both Linux and Windows. Put what's shared at the top, and
+only what differs in a `linux:` or `windows:` block. A block takes the same
+keys as the top of the file, and on that system its values win:
+
+| Key | How a block's value combines with the top-level one |
+|---|---|
+| `hooks`, `reshade_ini` | Merged key by key: the block replaces only the hooks or settings it names |
+| `locate` | A block that sets a way of finding the game (`steam`, `install_dir`, `script`) replaces the whole `locate`, its `prefix` included; a block that sets only `prefix` changes just that |
+| Everything else (`name`, `exe`, `packs`, `repos`, `shell`, ...) | Replaced whole; lists are not combined |
+
+```yaml
+name: Some Game
+exe: Binaries/Win64/SomeGame.exe
+locate:
+  steam: 123456
+hooks:
+  after_update: ./notify.sh
+
+linux:
+  hooks:
+    on_launch: ./linux-only.sh    # after_update still applies
+windows:
+  shell: [cmd, /C]
+  hooks:
+    after_update: notify.cmd      # replaces ./notify.sh on Windows
+```
+
+Each system only reads its own block, but unknown keys are reported in
+both. `lzshade repo add` and `repo remove` edit the top-level `repos:` list;
+if this system's block has its own `repos:`, edit that one by hand.
 
 ### Hooks
 
@@ -147,23 +204,26 @@ are applied by `install` and `update`, not at game start.
 
 ## Shader packs
 
-A pack is a shader collection that publishes releases as zips. Packs have
-their own files and pick their own games, so every matching game gets the
-pack however it was added.
+A pack is a shader collection that publishes releases as zips, described by
+a file of its own. A game gets the packs its file lists in `packs:`, and no
+others.
 
 - **Built in:** gposingway ([`packs/gposingway.yaml`](packs/gposingway.yaml)).
-  It matches FFXIV by exe (`ffxiv_dx11.exe`) or Steam app id (39210).
 - **Your own:** `~/.config/lzshade/packs/<name>.yaml`. A file named like a
   built-in pack replaces it.
-- **Opting out:** `skip_packs: [<name>]` in a game's file.
+- **Suggestions:** a pack's `games:` says which games it suits.
+  `lzshade game add` lists it in the new file of a game that matches:
+  gposingway for FFXIV, by its exe (`ffxiv_dx11.exe`) or Steam app id (39210).
+  After that, the game's `packs:` list is all that counts.
 
-A pack file that doesn't parse is reported by `status` and `update` and
-skipped, together with any built-in pack of the same name.
+A listed pack that can't be used (its file doesn't parse, or no pack has that
+name) is reported by `status` and `update` and left out. A broken file also
+hides a built-in pack of the same name, rather than quietly standing in for it.
 
 ### Pack file reference
 
 ```yaml
-games:                        # which games get it: any match counts
+games:                        # games it suits, for `game add` (optional)
   exe: [SomeGame.exe]         # exe name, ignoring case
   steam: [123456]             # Steam app id
   id: [somegame]              # lzshade game id
@@ -178,7 +238,15 @@ search_paths:                 # added to ReShade.ini
   effects: ['.\reshade-shaders\Shaders\**']
   textures: ['.\reshade-shaders\Textures\**']
 shell: [bash, -c]             # runs `check` (default: sh -c; PowerShell on Windows)
+
+linux: ...                    # overrides for Linux
+windows: ...                  # overrides for Windows
 ```
+
+Pack files take `linux:` and `windows:` blocks the same way game files do.
+`games` and `search_paths` merge list by list; everything else is replaced
+whole. The built-in gposingway file keeps its shared settings at the top and
+a `check` script in each block: shell on Linux, PowerShell on Windows.
 
 ### The check script
 
@@ -337,22 +405,27 @@ lzshade created there, and removes the folder only if it ends up empty.
 
 Older settings files (`games.json`, `repos.json`) are copied into game files
 the first time, and left in place for an older lzshade copy the add-on may
-still run. An old `gposingway: true` in a game file is dropped (the built-in
-pack finds FFXIV by itself), and `gposingway: false` becomes
-`skip_packs: [gposingway]`.
+still run.
+
+Game files from before games listed their packs are given a `packs:` list
+once, the first time they're read after upgrading, naming the packs they were getting: each pack
+that suits the game, less any in `skip_packs`, which goes. An old
+`gposingway: true` becomes `packs: [gposingway]`, and `false` becomes
+`packs: []`.
 
 ## Windows
 
-lzshade runs on Windows with the same commands and game files. What differs:
+lzshade runs on Windows with the same commands and game files; a file's
+`windows:` block holds whatever differs ([per-system settings](#per-system-settings)).
+What else differs:
 
 - No Wine prefix, so no d3dcompiler_47 step (Windows ships the DLL).
   `--prefix` and `locate: prefix` aren't used.
 - Steam is found through the registry, or `C:\Program Files (x86)\Steam`.
 - Scripts run with Windows PowerShell. A file's `shell:` can pick another,
   like `[cmd, /C]`.
-- FFXIV's Windows file ([`games/windows/ffxiv.yaml`](games/windows/ffxiv.yaml))
-  looks in XIVLauncher's config, then where the official installer and Steam
-  put the game.
+- FFXIV's file has a `windows:` block that looks in XIVLauncher's config,
+  then where the official installer and Steam put the game.
 - The add-on starts `lzshade.exe` directly, with pipes and no console
   window. It tells the platforms apart by `[LZSHADE] Command` in
   `ReShade.ini`: a path starting with `/` is run through Wine, anything else
@@ -469,8 +542,8 @@ release.
 
 | Path | Contents |
 |---|---|
-| `games/` | Game files lzshade ships (`windows/` for Windows), embedded in the binary |
-| `packs/` | Shader packs lzshade ships (`windows/` for Windows), embedded in the binary |
+| `games/` | Game files lzshade ships, embedded in the binary |
+| `packs/` | Shader packs lzshade ships, embedded in the binary |
 | `crates/core` | The library: game files, hooks, finding games, ReShade, d3dcompiler, packs, repos, state. `platform/` holds what differs between Linux and Windows. |
 | `crates/cli` | The `lzshade` command: `commands/` (one module per subcommand), `launch.rs` (game-start update), `background.rs`, `output.rs` |
 | `addon/` | The game-start ReShade add-on (C++) with ReShade's API headers and Dear ImGui's header. `addon/tests/` tests it under Wine. |
