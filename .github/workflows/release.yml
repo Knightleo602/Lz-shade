@@ -1,14 +1,29 @@
 name: Release
 
-# Pushing a tag like v0.2.0 checks it matches the version in Cargo.toml,
-# runs all of CI (which builds the release packages), and publishes the
-# packages with checksums as that version's GitHub release.
+# Every push to master checks whether the version in Cargo.toml has been
+# released yet. If there's no vX.Y.Z tag for it, this runs all of CI (which
+# builds the release packages), then tags the pushed commit vX.Y.Z and
+# publishes the packages with checksums as that version's GitHub release.
+# So a release is a version bump pushed to master. A version with a
+# pre-release part, like 0.2.0-rc.1, is published as a pre-release.
+#
+# The tag is made here rather than pushed by hand: a tag this workflow
+# creates with its own token doesn't start other workflows, so the release
+# has to happen in the same run. Running it by hand on master does the same
+# as a push, which retries a release that failed.
 on:
   push:
-    tags: ['v*']
+    branches: [master]
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+# One at a time, so two quick pushes can't both release the same version:
+# the second run waits, then finds the tag the first one made.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -16,28 +31,48 @@ env:
 jobs:
   version:
     name: Check the version
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-rust
         with:
           compilers: 'false'
           cache: 'false'
-      - name: Compare the tag with Cargo.toml
+      - name: Look for a tag of the version in Cargo.toml
+        id: version
         run: |
           version=$(cargo metadata --no-deps --format-version 1 |
             python3 -c 'import json, sys; print(json.load(sys.stdin)["packages"][0]["version"])')
-          [ "v$version" = "$GITHUB_REF_NAME" ] ||
-            { echo "tag $GITHUB_REF_NAME doesn't match version $version in Cargo.toml"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # ls-remote exits 2 when no ref matches; anything else non-zero
+          # is a failure to ask, which mustn't read as "not released".
+          status=0
+          git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null || status=$?
+          case $status in
+          0)
+            echo "v$version is already released; nothing to do"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            ;;
+          2)
+            echo "v$version isn't released yet; releasing this commit"
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            ;;
+          *) exit "$status" ;;
+          esac
 
   ci:
     name: CI
     needs: version
+    if: needs.version.outputs.release == 'true'
     uses: ./.github/workflows/ci.yml
 
   publish:
     name: Publish
-    needs: ci
+    needs: [version, ci]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -53,9 +88,14 @@ jobs:
         working-directory: dist
         run: sha256sum ./*.tar.gz ./*.zip > SHA256SUMS
 
-      - name: Publish the release
+      # Creating the release with --target makes the tag on that commit.
+      - name: Tag and publish the release
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip dist/SHA256SUMS \
-            --repo "$GITHUB_REPOSITORY" --title "lzshade ${GITHUB_REF_NAME#v}" --generate-notes
+          prerelease=()
+          case $VERSION in *-*) prerelease=(--prerelease) ;; esac
+          gh release create "v$VERSION" dist/*.tar.gz dist/*.zip dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "lzshade $VERSION" --generate-notes "${prerelease[@]}"

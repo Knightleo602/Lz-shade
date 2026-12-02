@@ -607,10 +607,16 @@ CI runs each check as its own job, so the run's graph shows which one failed:
 | Release build | Linux, cross-building for Linux (static, musl) and Windows | Format, Clippy, Test |
 
 The release build's packages are kept as the run's artifacts for a week.
-Pushing a version tag (`v0.2.0`, matching `Cargo.toml`) checks the version,
-runs all of CI, and publishes those packages with checksums as a GitHub
-release. Shared set-up (Rust, mingw-w64, musl, caching) lives in
+Shared set-up (Rust, mingw-w64, musl, caching) lives in
 `.github/actions/setup-rust`.
+
+To release, bump `version` in `Cargo.toml`, run `cargo build` so
+`Cargo.lock` follows (CI builds with `--locked`), and push both to master.
+The Release workflow sees that the version has no `v` tag yet, runs all of
+CI, then tags the commit (`v0.2.0`) and publishes the packages with
+checksums as a GitHub release. A version like `0.2.0-rc.1` is published as a
+pre-release. Don't push version tags by hand: a version that already has
+its tag is taken as released.
 
 ## Layout
 
