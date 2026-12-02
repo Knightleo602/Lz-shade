@@ -684,7 +684,8 @@ mod tests {
             .broken
             .insert("broken".into(), "reading broken.yaml: bad".into());
 
-        // Listing is what counts: a game it doesn't suit still gets it.
+        // Exactly the listed packs, in order; a broken file or a name no
+        // pack has is reported instead.
         let listed_packs = listed(
             available.clone(),
             &["gposingway".into(), "broken".into(), "missing".into()],
@@ -697,7 +698,7 @@ mod tests {
             "{:?}",
             listed_packs.broken
         );
-        // And a game that suits it doesn't, unless it lists it.
+        // An empty list gets no packs at all.
         assert!(listed(available, &[]).packs.is_empty());
     }
 
@@ -731,6 +732,8 @@ mod tests {
             .env("HTTPS_PROXY", "http://127.0.0.1:9")
             .env("http_proxy", "http://127.0.0.1:9")
             .env("ALL_PROXY", "http://127.0.0.1:9")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
             .stdin(std::process::Stdio::null());
         let output = command.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);

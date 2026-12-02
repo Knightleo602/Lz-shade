@@ -251,8 +251,7 @@ pub fn run_locate(script: &str, shell_command: &[String], file: &Path) -> Result
 /// of each stream are kept.
 fn output_within(mut command: Command, limit: Duration) -> io::Result<Option<Output>> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    platform::own_process_group(&mut command);
-    let mut child = command.spawn()?;
+    let (mut child, tree) = platform::ScriptTree::spawn(&mut command)?;
     let stdout = Collected::start(
         child
             .stdout
@@ -272,7 +271,7 @@ fn output_within(mut command: Command, limit: Duration) -> io::Result<Option<Out
             break status;
         }
         if Instant::now() >= deadline {
-            platform::kill_tree(&mut child);
+            tree.kill(&mut child);
             let _ = child.wait();
             return Ok(None);
         }
