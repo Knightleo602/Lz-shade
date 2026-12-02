@@ -52,6 +52,20 @@ jobs:
             fi
           done
 
+      # Both add-ons, so 64 and 32-bit games update as they start. Each
+      # carries its file name in its version resource, in UTF-16.
+      - name: Check both add-ons are bundled
+        env:
+          BINARY: target/${{ matrix.target }}/release/${{ matrix.binary }}
+        run: |
+          python3 - "$BINARY" <<'EOF'
+          import sys
+          data = open(sys.argv[1], "rb").read()
+          for addon in ("lzshade.addon64", "lzshade.addon32"):
+              if addon.encode("utf-16-le") not in data:
+                  sys.exit(f"::error::{sys.argv[1]} doesn't contain {addon}")
+          EOF
+
       - name: Package
         env:
           TARGET: ${{ matrix.target }}

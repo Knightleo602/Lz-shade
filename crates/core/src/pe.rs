@@ -291,6 +291,16 @@ pub(crate) mod tests {
         bytes[at..at + value.len()].copy_from_slice(value);
     }
 
+    /// A stand-in DLL of `bits` whose version resource says `product` and
+    /// `version`, like a real ReShade (`"ReShade"`) or someone else's.
+    pub(crate) fn fake_dll(product: &str, version: &str, bits: Bitness) -> Vec<u8> {
+        let mut dll = fake_exe(bits, &["kernel32.dll"], &[]);
+        for text in ["ProductName", product, "ProductVersion", version] {
+            dll.extend(utf16z(text));
+        }
+        dll
+    }
+
     /// A PE with one section, mapped at 0x1000 from file offset 0x400,
     /// importing `imported` and delay-loading `delayed`.
     pub(crate) fn fake_exe(bitness: Bitness, imported: &[&str], delayed: &[&str]) -> Vec<u8> {

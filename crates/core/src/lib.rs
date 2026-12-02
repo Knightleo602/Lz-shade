@@ -18,6 +18,7 @@ pub mod packs;
 pub mod paths;
 pub mod pe;
 pub mod platform;
+pub mod renderer;
 pub mod report;
 pub mod repos;
 pub mod reshade;
