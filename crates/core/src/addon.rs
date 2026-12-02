@@ -140,13 +140,6 @@ fn helper_is_current(helper: &Path) -> Result<bool> {
     if same_file(&exe, helper) {
         return Ok(true);
     }
-    // Sizes first: reading both binaries whole is only needed when they match.
-    let (Ok(helper_meta), Ok(exe_meta)) = (fs::metadata(helper), fs::metadata(&exe)) else {
-        return Ok(false);
-    };
-    if helper_meta.len() != exe_meta.len() {
-        return Ok(false);
-    }
     let Ok(installed) = fs::read(helper) else {
         return Ok(false);
     };

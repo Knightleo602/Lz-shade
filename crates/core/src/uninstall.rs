@@ -134,6 +134,20 @@ pub fn plan(install: &GameInstall, options: &Options) -> Result<Plan> {
     })
 }
 
+/// After a purge, deletes the download lock and lzshade's data folder, the
+/// folder only if nothing else is left in it so nothing lzshade didn't make
+/// is lost. Call it once the purge has let go of the lock: Windows can't
+/// delete a file that's open. Returns whether the folder went.
+pub fn remove_data_dir(plan: &Plan) -> bool {
+    let Some(dir) = &plan.data_dir else {
+        return false;
+    };
+    if let Ok(lock) = paths::download_lock() {
+        let _ = fs::remove_file(lock);
+    }
+    fs::remove_dir(dir).is_ok()
+}
+
 #[derive(Debug, Clone)]
 pub struct Summary {
     /// Where the game files went, when they were moved rather than deleted.
@@ -199,15 +213,6 @@ pub fn run(
         reporter.step(&format!("Deleting {}", dir.display()));
         fsutil::remove_path(dir)?;
         deleted.push(dir.clone());
-    }
-    if let Some(dir) = &plan.data_dir {
-        // Held by this purge; on Windows it may only go once that ends.
-        let _ = fs::remove_file(paths::download_lock()?);
-        // The folder only goes if it's empty now, so nothing lzshade didn't
-        // make is lost.
-        if fs::remove_dir(dir).is_ok() {
-            deleted.push(dir.clone());
-        }
     }
 
     if plan.installed_here {

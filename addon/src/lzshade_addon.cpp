@@ -611,9 +611,10 @@ namespace
 			run_native(command);
 	}
 
-	DWORD WINAPI update_thread(LPVOID param)
+	// The worker thread's work: runs the update, then says it's done.
+	void run_worker(std::string *param)
 	{
-		const std::unique_ptr<std::string> command(static_cast<std::string *>(param));
+		const std::unique_ptr<std::string> command(param);
 		// An exception leaving this thread would end the game with it.
 		try
 		{
@@ -631,7 +632,15 @@ namespace
 			}
 		}
 		SetEvent(g_finished);
-		return 0;
+	}
+
+	DWORD WINAPI update_thread(LPVOID param)
+	{
+		run_worker(static_cast<std::string *>(param));
+		// Lets go of the reference start_update took for this thread as its
+		// very last act, so the add-on can only be unloaded once none of its
+		// code is running.
+		FreeLibraryAndExitThread(g_module, 0);
 	}
 
 	void start_update()
@@ -651,9 +660,9 @@ namespace
 			log(reshade::log::level::warning, "no [LZSHADE] Command in ReShade.ini; skipping the update");
 			return;
 		}
-		// ReShade sets `size` to the value's full length; a cut-off path
-		// could name some other program.
-		if (size > sizeof(command))
+		// A value that fills the whole buffer may have been cut short, and a
+		// cut-off path could name some other program.
+		if (strnlen(command, sizeof(command)) >= sizeof(command) - 1)
 		{
 			set_status("[LZSHADE] Command in ReShade.ini is too long.");
 			log(reshade::log::level::error, "[LZSHADE] Command is too long; skipping the update");
@@ -667,10 +676,22 @@ namespace
 			return;
 		}
 		g_started = GetTickCount64();
+		// ReShade unloads its add-ons when the game releases its last device,
+		// which some games do with a throwaway device before the real one.
+		// The worker holds a reference of its own, so the add-on stays loaded
+		// until the worker is done rather than being unloaded under it.
+		HMODULE self = nullptr;
+		if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&g_module), &self))
+		{
+			set_status("Couldn't start the update.");
+			SetEvent(g_finished);
+			return;
+		}
 		auto owned = std::make_unique<std::string>(command);
 		const HANDLE worker = CreateThread(nullptr, 0, &update_thread, owned.get(), 0, nullptr);
 		if (worker == nullptr)
 		{
+			FreeLibrary(self);
 			set_status("Couldn't start the update.");
 			SetEvent(g_finished);
 			return;

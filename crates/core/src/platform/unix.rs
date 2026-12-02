@@ -4,7 +4,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 
 use anyhow::{Context, Result};
 
@@ -22,9 +22,6 @@ const COMM_LEN: usize = 15;
 /// are checked: a shell or editor that merely mentions the name in its
 /// arguments doesn't count.
 pub fn is_running(exe_name: &str) -> bool {
-    if exe_name.is_empty() {
-        return false;
-    }
     let Ok(entries) = fs::read_dir("/proc") else {
         return false;
     };
@@ -37,34 +34,20 @@ pub fn is_running(exe_name: &str) -> bool {
             return false;
         }
         let comm = fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
-        // comm is a few bytes; cmdline can be long, so it's only read when
-        // comm doesn't already say.
-        comm_matches(exe_name, &comm)
-            || argv0_matches(
-                exe_name,
-                &fs::read(entry.path().join("cmdline")).unwrap_or_default(),
-            )
+        let cmdline = fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        is_game_process(exe_name, &comm, &cmdline)
     })
 }
 
 /// Checks a process's `/proc/<pid>/comm` and `/proc/<pid>/cmdline`.
-#[cfg(test)]
 fn is_game_process(exe_name: &str, comm: &str, cmdline: &[u8]) -> bool {
-    comm_matches(exe_name, comm) || argv0_matches(exe_name, cmdline)
-}
-
-/// Whether `/proc/<pid>/comm` names `exe_name`, cut to the length Linux keeps.
-fn comm_matches(exe_name: &str, comm: &str) -> bool {
-    let comm = comm.trim_end();
-    let short = &exe_name.as_bytes()[..exe_name.len().min(COMM_LEN)];
-    !exe_name.is_empty() && !comm.is_empty() && comm.as_bytes().eq_ignore_ascii_case(short)
-}
-
-/// Whether the program in `/proc/<pid>/cmdline` is `exe_name`, as a Linux
-/// or Windows path.
-fn argv0_matches(exe_name: &str, cmdline: &[u8]) -> bool {
     if exe_name.is_empty() {
         return false;
+    }
+    let comm = comm.trim_end();
+    let short = &exe_name.as_bytes()[..exe_name.len().min(COMM_LEN)];
+    if !comm.is_empty() && comm.as_bytes().eq_ignore_ascii_case(short) {
+        return true;
     }
     let argv0 = cmdline.split(|&b| b == 0).next().unwrap_or_default();
     let file_name = argv0
@@ -97,6 +80,25 @@ pub fn make_executable(path: &Path) -> Result<()> {
 /// Its own process group, so it isn't caught up in the game's.
 pub fn detach(command: &mut Command) {
     command.process_group(0);
+}
+
+/// Starts `command` in a process group of its own, so [`kill_tree`] also
+/// stops whatever it starts.
+pub fn own_process_group(command: &mut Command) {
+    command.process_group(0);
+}
+
+/// Kills `child` and, when it was started with [`own_process_group`],
+/// everything else in its process group.
+pub fn kill_tree(child: &mut Child) {
+    if let Ok(group) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: kill(2) with a negative pid signals the process group
+        // `child` leads; it touches no memory of ours.
+        unsafe {
+            libc::kill(-group, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
 }
 
 /// Nothing to do: Rust opens files close-on-exec, so children only get the

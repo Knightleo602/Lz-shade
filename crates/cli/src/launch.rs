@@ -56,8 +56,9 @@ fn report_on_launch(address: SocketAddr, overrides: &Overrides) -> Result<()> {
     let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_secs(5)) else {
         // The add-on stopped waiting, so ReShade may be loading shaders by
         // now and nothing in the game folder may change. What's new can
-        // still be downloaded, to go in at the next start.
-        return game::detect(overrides).and_then(|install| background::download(&install));
+        // still be downloaded, detached like any background download, to go
+        // in at the next start.
+        return game::detect(overrides).and_then(|install| background::start(&install));
     };
     // Connected first, so that even failing to work out the game is the
     // add-on's to show, rather than leaving it waiting.
