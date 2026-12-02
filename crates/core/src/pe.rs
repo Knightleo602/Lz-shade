@@ -1,9 +1,62 @@
-//! Just enough PE reading to pull strings out of a DLL's version resource and
-//! to see which DLLs an exe imports.
+//! Just enough PE reading to pull strings out of a DLL's version resource,
+//! to see which DLLs an exe imports, and whether it's 32 or 64-bit.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+/// Whether a Windows program is 32 or 64-bit. Game files write it as
+/// `bits: 32` or `bits: 64`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub enum Bitness {
+    Bits32,
+    Bits64,
+}
+
+impl Bitness {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Bitness::Bits32 => "32-bit",
+            Bitness::Bits64 => "64-bit",
+        }
+    }
+}
+
+impl From<Bitness> for u32 {
+    fn from(bits: Bitness) -> u32 {
+        match bits {
+            Bitness::Bits32 => 32,
+            Bitness::Bits64 => 64,
+        }
+    }
+}
+
+impl TryFrom<u32> for Bitness {
+    type Error = String;
+
+    fn try_from(bits: u32) -> Result<Self, String> {
+        match bits {
+            32 => Ok(Bitness::Bits32),
+            64 => Ok(Bitness::Bits64),
+            _ => Err(format!("`bits` is 32 or 64, not {bits}")),
+        }
+    }
+}
+
+/// Whether the program at `path` is 32 or 64-bit, from its headers alone.
+pub fn bitness(path: &Path) -> io::Result<Bitness> {
+    Ok(read_headers(&mut File::open(path)?)?.bitness)
+}
+
+/// Whether the program in `bytes` is 32 or 64-bit, or `None` if it isn't one.
+pub fn bitness_of(bytes: &[u8]) -> Option<Bitness> {
+    read_headers(&mut io::Cursor::new(bytes))
+        .ok()
+        .map(|headers| headers.bitness)
+}
 
 /// The DLLs a PE file imports, delay-loaded ones included, in lower case.
 ///
@@ -13,7 +66,17 @@ pub fn imports(path: &Path) -> io::Result<Vec<String>> {
     read_imports(&mut File::open(path)?)
 }
 
-fn read_imports<R: Read + Seek>(file: &mut R) -> io::Result<Vec<String>> {
+/// The parts of a PE's headers the readers here use.
+struct Headers {
+    /// Where the `PE\0\0` signature is.
+    pe: u64,
+    section_count: usize,
+    optional_size: usize,
+    optional: Vec<u8>,
+    bitness: Bitness,
+}
+
+fn read_headers<R: Read + Seek>(file: &mut R) -> io::Result<Headers> {
     let dos = read_at(file, 0, 64)?;
     if !dos.starts_with(b"MZ") {
         return Err(not_pe());
@@ -26,12 +89,35 @@ fn read_imports<R: Read + Seek>(file: &mut R) -> io::Result<Vec<String>> {
     let section_count = usize::from(le_u16(&head, 6)?).min(96);
     let optional_size = usize::from(le_u16(&head, 20)?).min(4096);
     let optional = read_at(file, pe + 24, optional_size)?;
-    // Where the data directory count and the directories start, for PE32
-    // and PE32+ (64-bit).
-    let (count_at, dirs_at) = match le_u16(&optional, 0)? {
-        0x10b => (92, 96),
-        0x20b => (108, 112),
+    // The optional header starts with its magic: PE32 for 32-bit programs,
+    // PE32+ for 64-bit ones.
+    let bitness = match le_u16(&optional, 0)? {
+        0x10b => Bitness::Bits32,
+        0x20b => Bitness::Bits64,
         _ => return Err(not_pe()),
+    };
+    Ok(Headers {
+        pe,
+        section_count,
+        optional_size,
+        optional,
+        bitness,
+    })
+}
+
+fn read_imports<R: Read + Seek>(file: &mut R) -> io::Result<Vec<String>> {
+    let Headers {
+        pe,
+        section_count,
+        optional_size,
+        optional,
+        bitness,
+    } = read_headers(file)?;
+    // Where the data directory count and the directories start: PE32+ has
+    // wider fields before them.
+    let (count_at, dirs_at) = match bitness {
+        Bitness::Bits32 => (92, 96),
+        Bitness::Bits64 => (108, 112),
     };
     let dir_count = le_u32(&optional, count_at)? as usize;
     let directory = |index: usize| -> io::Result<Option<(u32, u32)>> {
@@ -168,7 +254,7 @@ fn utf16z(s: &str) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -205,19 +291,25 @@ mod tests {
         bytes[at..at + value.len()].copy_from_slice(value);
     }
 
-    /// A 64-bit PE with one section, mapped at 0x1000 from file offset
-    /// 0x400, importing `imported` and delay-loading `delayed`.
-    fn fake_exe(imported: &[&str], delayed: &[&str]) -> Vec<u8> {
+    /// A PE with one section, mapped at 0x1000 from file offset 0x400,
+    /// importing `imported` and delay-loading `delayed`.
+    pub(crate) fn fake_exe(bitness: Bitness, imported: &[&str], delayed: &[&str]) -> Vec<u8> {
+        // The optional header's size, magic and where its data directories
+        // start, for PE32 and PE32+.
+        let (optional_size, magic, dirs_at) = match bitness {
+            Bitness::Bits32 => (224, 0x10bu16, 96),
+            Bitness::Bits64 => (240, 0x20bu16, 112),
+        };
         let mut exe = Vec::new();
         put(&mut exe, 0, b"MZ");
         put(&mut exe, 0x3c, &0x80u32.to_le_bytes());
         put(&mut exe, 0x80, b"PE\0\0");
         put(&mut exe, 0x80 + 6, &1u16.to_le_bytes());
-        put(&mut exe, 0x80 + 20, &240u16.to_le_bytes());
+        put(&mut exe, 0x80 + 20, &(optional_size as u16).to_le_bytes());
         let optional = 0x80 + 24;
-        put(&mut exe, optional, &0x20bu16.to_le_bytes());
-        put(&mut exe, optional + 108, &16u32.to_le_bytes());
-        let section = optional + 240;
+        put(&mut exe, optional, &magic.to_le_bytes());
+        put(&mut exe, optional + dirs_at - 4, &16u32.to_le_bytes());
+        let section = optional + optional_size;
         put(&mut exe, section + 8, &0x1000u32.to_le_bytes()); // virtual size
         put(&mut exe, section + 12, &0x1000u32.to_le_bytes()); // virtual address
         put(&mut exe, section + 16, &0x1000u32.to_le_bytes()); // raw size
@@ -231,8 +323,12 @@ mod tests {
             (13, 0x1400u32, 32, 4, delayed),
         ] {
             let size = (names.len() as u32 + 1) * entry_size as u32;
-            put(&mut exe, optional + 112 + dir * 8, &table.to_le_bytes());
-            put(&mut exe, optional + 112 + dir * 8 + 4, &size.to_le_bytes());
+            put(&mut exe, optional + dirs_at + dir * 8, &table.to_le_bytes());
+            put(
+                &mut exe,
+                optional + dirs_at + dir * 8 + 4,
+                &size.to_le_bytes(),
+            );
             for (i, name) in names.iter().enumerate() {
                 let entry = (table - 0x1000 + 0x400) as usize + i * entry_size;
                 put(&mut exe, entry + name_at, &name_rva.to_le_bytes());
@@ -250,20 +346,44 @@ mod tests {
 
     #[test]
     fn lists_imports_and_delay_loads() {
-        let exe = fake_exe(
-            &["KERNEL32.dll", "d3d11.dll", "DXGI.dll"],
-            &["XInput1_4.dll"],
-        );
-        let names = read_imports(&mut io::Cursor::new(exe)).unwrap();
-        assert_eq!(
-            names,
-            ["kernel32.dll", "d3d11.dll", "dxgi.dll", "xinput1_4.dll"]
-        );
+        for bitness in [Bitness::Bits32, Bitness::Bits64] {
+            let exe = fake_exe(
+                bitness,
+                &["KERNEL32.dll", "d3d11.dll", "DXGI.dll"],
+                &["XInput1_4.dll"],
+            );
+            let names = read_imports(&mut io::Cursor::new(exe)).unwrap();
+            assert_eq!(
+                names,
+                ["kernel32.dll", "d3d11.dll", "dxgi.dll", "xinput1_4.dll"],
+                "{bitness:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tells_32_and_64_bit_apart() {
+        for bitness in [Bitness::Bits32, Bitness::Bits64] {
+            let exe = fake_exe(bitness, &["d3d9.dll"], &[]);
+            assert_eq!(bitness_of(&exe), Some(bitness));
+        }
+        assert_eq!(bitness_of(b"MZ not really"), None);
+    }
+
+    #[test]
+    fn reads_bits_as_32_or_64() {
+        assert_eq!(Bitness::try_from(32), Ok(Bitness::Bits32));
+        assert_eq!(u32::from(Bitness::Bits64), 64);
+        assert!(Bitness::try_from(16).unwrap_err().contains("32 or 64"));
     }
 
     #[test]
     fn refuses_what_isnt_pe() {
         assert!(read_imports(&mut io::Cursor::new(b"#!/bin/sh\n".to_vec())).is_err());
         assert!(read_imports(&mut io::Cursor::new(vec![0; 4096])).is_err());
+        // A PE whose optional header is neither PE32 nor PE32+.
+        let mut odd = fake_exe(Bitness::Bits64, &[], &[]);
+        put(&mut odd, 0x80 + 24, &0x107u16.to_le_bytes());
+        assert!(read_imports(&mut io::Cursor::new(odd)).is_err());
     }
 }
