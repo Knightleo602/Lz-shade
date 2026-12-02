@@ -361,11 +361,16 @@ mod tests {
         let install = detect_game(&game, &overrides).unwrap();
         assert_eq!(install.source, Source::Manual);
         assert_eq!(install.game_dir, Path::new("/elsewhere"));
-        assert_eq!(install.prefix.as_deref(), Some(Path::new("/other-pfx")));
-        assert_eq!(
-            install.system32().as_deref(),
-            Some(Path::new("/other-pfx/drive_c/windows/system32"))
-        );
+        if platform::GAMES_RUN_IN_WINE {
+            assert_eq!(install.prefix.as_deref(), Some(Path::new("/other-pfx")));
+            assert_eq!(
+                install.system32().as_deref(),
+                Some(Path::new("/other-pfx/drive_c/windows/system32"))
+            );
+        } else {
+            // Games on Windows don't run in a prefix, whatever was given.
+            assert_eq!(install.prefix, None);
+        }
     }
 
     #[test]
