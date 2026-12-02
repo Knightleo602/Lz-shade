@@ -1,10 +1,13 @@
 //! Linux: games run under Wine or Proton.
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::Once;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use anyhow::{Context, Result};
 
@@ -82,23 +85,115 @@ pub fn detach(command: &mut Command) {
     command.process_group(0);
 }
 
-/// Starts `command` in a process group of its own, so [`kill_tree`] also
-/// stops whatever it starts.
-pub fn own_process_group(command: &mut Command) {
-    command.process_group(0);
+/// A script started in a process group of its own, so [`ScriptTree::kill`]
+/// also stops whatever it starts.
+///
+/// Its own group also keeps the terminal's Ctrl+C from reaching it, so
+/// while it runs, the signals that end lzshade (Ctrl+C, a closed terminal,
+/// `kill`) are passed on to the group. Otherwise a script lzshade gave up on
+/// that way would keep running with no time limit.
+pub struct ScriptTree {
+    group: libc::pid_t,
+    slot: Option<usize>,
 }
 
-/// Kills `child` and, when it was started with [`own_process_group`],
-/// everything else in its process group.
-pub fn kill_tree(child: &mut Child) {
-    if let Ok(group) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: kill(2) with a negative pid signals the process group
-        // `child` leads; it touches no memory of ours.
-        unsafe {
-            libc::kill(-group, libc::SIGKILL);
+/// The process groups of the scripts running now, 0 marking a free slot,
+/// for [`pass_on`] to read.
+static SCRIPT_GROUPS: [AtomicI32; 64] = [const { AtomicI32::new(0) }; 64];
+
+impl ScriptTree {
+    pub fn spawn(command: &mut Command) -> io::Result<(Child, Self)> {
+        command.process_group(0);
+        pass_signals_on();
+        let child = command.spawn()?;
+        let group = libc::pid_t::try_from(child.id()).unwrap_or(0);
+        let slot = (group > 0)
+            .then(|| {
+                SCRIPT_GROUPS.iter().position(|slot| {
+                    slot.compare_exchange(0, group, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                })
+            })
+            .flatten();
+        Ok((child, Self { group, slot }))
+    }
+
+    /// Kills `child`, the script, and everything else in its group.
+    pub fn kill(&self, child: &mut Child) {
+        if self.group > 0 {
+            // SAFETY: kill(2) with a negative pid signals the process group
+            // the script leads; it touches no memory of ours.
+            unsafe {
+                libc::kill(-self.group, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+    }
+}
+
+impl Drop for ScriptTree {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot {
+            SCRIPT_GROUPS[slot].store(0, Ordering::SeqCst);
         }
     }
-    let _ = child.kill();
+}
+
+/// Has [`pass_on`] handle the signals that end lzshade, except any lzshade
+/// was started ignoring (as `nohup` does) or that something else handles.
+fn pass_signals_on() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: both sigaction structs are zeroed, which is valid for
+            // them, before use; the handler only makes async-signal-safe
+            // calls.
+            unsafe {
+                let mut current: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, std::ptr::null(), &mut current) != 0
+                    || current.sa_sigaction != libc::SIG_DFL
+                {
+                    continue;
+                }
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = pass_on as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut action.sa_mask);
+                libc::sigaction(signal, &action, std::ptr::null_mut());
+            }
+        }
+    });
+}
+
+/// Sends `signal` on to every running script's group, then lets it end
+/// lzshade as it would have.
+extern "C" fn pass_on(signal: libc::c_int) {
+    for slot in &SCRIPT_GROUPS {
+        let group = slot.load(Ordering::SeqCst);
+        if group > 0 {
+            // SAFETY: kill(2) is async-signal-safe and touches no memory
+            // of ours.
+            unsafe {
+                libc::kill(-group, signal);
+            }
+        }
+    }
+    // SAFETY: signal(2) and raise(3) are async-signal-safe. The raised
+    // signal waits until this handler returns, then takes its default
+    // action.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
+/// Whether `path` still names the open `file`, rather than a file put in
+/// its place after it was deleted.
+pub fn same_file(file: &File, path: &Path) -> bool {
+    match (file.metadata(), fs::metadata(path)) {
+        (Ok(open), Ok(named)) => open.dev() == named.dev() && open.ino() == named.ino(),
+        _ => false,
+    }
 }
 
 /// Nothing to do: Rust opens files close-on-exec, so children only get the
