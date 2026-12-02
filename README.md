@@ -85,10 +85,11 @@ Windows.
 
 `game add --steam` finds the game through Steam's library files and picks the
 exe that imports Direct3D 10, 11 or 12 (`--exe` overrides that). It starts the
-game on ReShade's standard effects
-([crosire/reshade-shaders](https://github.com/crosire/reshade-shaders)),
-unless a shader pack already covers the game. Proton already prefers a native
-`dxgi.dll`, so no launch options are needed.
+game on the shader packs that suit it (see [Shader packs](#shader-packs)), or
+on ReShade's standard effects
+([crosire/reshade-shaders](https://github.com/crosire/reshade-shaders)) if
+none do. Proton already prefers a native `dxgi.dll`, so no launch options are
+needed.
 
 `lzshade game remove <id>` deletes a game's file once it's uninstalled.
 
@@ -105,7 +106,7 @@ locate:                           # exactly one of steam, install_dir, script
   # prefix: ~/Games/some-game/pfx   overrides the prefix found by the others
 
 d3dcompiler: true                 # put the native d3dcompiler_47.dll in the prefix (default)
-skip_packs: [gposingway]          # packs this game shouldn't get
+packs: [gposingway]               # shader packs this game gets, by name
 
 repos:                            # GitHub shader repositories
   - crosire/reshade-shaders
@@ -143,7 +144,7 @@ keys as the top of the file, and on that system its values win:
 |---|---|
 | `hooks`, `reshade_ini` | Merged key by key: the block replaces only the hooks or settings it names |
 | `locate` | Merged key by key, except that a way of finding the game (`steam`, `install_dir`, `script`) replaces the top-level way rather than adding a second |
-| Everything else (`name`, `exe`, `repos`, `shell`, ...) | Replaced whole; lists are not combined |
+| Everything else (`name`, `exe`, `packs`, `repos`, `shell`, ...) | Replaced whole; lists are not combined |
 
 ```yaml
 name: Some Game
@@ -185,23 +186,26 @@ are applied by `install` and `update`, not at game start.
 
 ## Shader packs
 
-A pack is a shader collection that publishes releases as zips. Packs have
-their own files and pick their own games, so every matching game gets the
-pack however it was added.
+A pack is a shader collection that publishes releases as zips, described by
+a file of its own. A game gets the packs its file lists in `packs:`, and no
+others.
 
 - **Built in:** gposingway ([`packs/gposingway.yaml`](packs/gposingway.yaml)).
-  It matches FFXIV by exe (`ffxiv_dx11.exe`) or Steam app id (39210).
 - **Your own:** `~/.config/lzshade/packs/<name>.yaml`. A file named like a
   built-in pack replaces it.
-- **Opting out:** `skip_packs: [<name>]` in a game's file.
+- **Suggestions:** a pack's `games:` says which games it suits.
+  `lzshade game add` lists it in the new file of a game that matches:
+  gposingway for FFXIV, by its exe (`ffxiv_dx11.exe`) or Steam app id (39210).
+  After that, the game's `packs:` list is all that counts.
 
-A pack file that doesn't parse is reported by `status` and `update` and
-skipped, together with any built-in pack of the same name.
+A listed pack that can't be used (its file doesn't parse, or no pack has that
+name) is reported by `status` and `update` and left out. A broken file also
+hides a built-in pack of the same name, rather than quietly standing in for it.
 
 ### Pack file reference
 
 ```yaml
-games:                        # which games get it: any match counts
+games:                        # games it suits, for `game add` (optional)
   exe: [SomeGame.exe]         # exe name, ignoring case
   steam: [123456]             # Steam app id
   id: [somegame]              # lzshade game id
@@ -380,9 +384,13 @@ lzshade created there, and removes the folder only if it ends up empty.
 
 Older settings files (`games.json`, `repos.json`) are copied into game files
 the first time, and left in place for an older lzshade copy the add-on may
-still run. An old `gposingway: true` in a game file is dropped (the built-in
-pack finds FFXIV by itself), and `gposingway: false` becomes
-`skip_packs: [gposingway]`.
+still run.
+
+Game files from before games listed their packs are given a `packs:` list
+the first time they're read, naming the packs they were getting: each pack
+that suits the game, less any in `skip_packs`, which goes. An old
+`gposingway: true` becomes `packs: [gposingway]`, and `false` becomes
+`packs: []`.
 
 ## Windows
 

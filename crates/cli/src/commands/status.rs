@@ -95,10 +95,7 @@ fn print_status(status: &Status) {
     );
     row("ReShade.ini", present(game.reshade_ini));
     for error in &install.pack_errors {
-        row(
-            "pack file",
-            &format!("couldn't be read, so it's left out: {error}"),
-        );
+        row("pack", &format!("left out: {error}"));
     }
     for pack in &status.packs {
         row(

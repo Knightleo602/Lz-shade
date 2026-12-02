@@ -45,9 +45,10 @@ pub struct GameInstall {
     /// Whether the game's file wants the native d3dcompiler_47.dll in the
     /// prefix. See [`GameInstall::manages_d3dcompiler`].
     pub d3dcompiler: bool,
-    /// The shader packs that match the game (less any its file skips).
+    /// The shader packs the game's file lists, in its order.
     pub packs: Vec<Pack>,
-    /// Pack files that couldn't be read, so may be missing from `packs`.
+    /// Why listed packs are missing from `packs`: a pack file that couldn't
+    /// be read, or a name no pack has.
     pub pack_errors: Vec<String>,
     /// Extra shader repositories, in the file's order.
     pub repos: Vec<Repo>,
@@ -180,10 +181,8 @@ pub fn detect_game(config: &GameConfig, overrides: &Overrides) -> Result<GameIns
         }
     };
 
-    let packs::Loaded {
-        packs,
-        broken: pack_errors,
-    } = packs::for_game(config)?;
+    let packs::Loaded { packs, broken } = packs::for_game(config)?;
+    let pack_errors = broken.into_values().collect();
 
     Ok(GameInstall {
         id: config.id.clone(),

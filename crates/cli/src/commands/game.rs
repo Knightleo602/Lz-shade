@@ -64,14 +64,17 @@ fn add_from_steam(
         None => (games::find_exe(&game)?, GraphicsApi::Dxgi),
     };
     let name = name.unwrap_or(&game.name);
-    // A game that gets a shader pack starts on that alone: packs like
-    // gposingway bring ReShade's standard effects, and the repo would load
-    // them a second time.
-    let mut text = games::steam_file(name, game.app_id, &exe, &games::standard_repos());
-    let draft = GameConfig::parse(id, &games::file_path(id)?, &text)?;
-    if !packs::for_game(&draft)?.packs.is_empty() {
-        text = games::steam_file(name, game.app_id, &exe, &[]);
-    }
+    // The file lists the packs that suit the game. A game that gets one
+    // starts on that alone: packs like gposingway bring ReShade's standard
+    // effects, and the repo would load them a second time.
+    let draft = games::steam_file(name, game.app_id, &exe, &[], &[]);
+    let suggested = packs::suggested(&GameConfig::parse(id, &games::file_path(id)?, &draft)?)?;
+    let repos = if suggested.is_empty() {
+        games::standard_repos()
+    } else {
+        Vec::new()
+    };
+    let text = games::steam_file(name, game.app_id, &exe, &suggested, &repos);
     let config = games::create(id, &text)?;
 
     println!("Added {} as {id}.", config.name);
@@ -131,13 +134,10 @@ fn describe_new(config: &GameConfig, steam_game: Option<&SteamGame>) {
     match packs::for_game(config) {
         Ok(found) => {
             for pack in found.packs {
-                row(
-                    "shaders",
-                    &format!("{} (pack, found for this game)", pack.name),
-                );
+                row("shaders", &format!("{} (pack)", pack.name));
             }
-            for error in found.broken {
-                row("pack file", &format!("couldn't be read: {error}"));
+            for error in found.broken.values() {
+                row("pack", &format!("can't be used: {error}"));
             }
         }
         Err(err) => row("packs", &format!("couldn't be read: {err:#}")),

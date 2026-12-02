@@ -1,13 +1,12 @@
 # gposingway's shaders and presets, made for FFXIV's GPose.
 #
-# lzshade ships this pack, and every game it matches below gets it, however
-# the game was added; a game's file turns it off with
-# `skip_packs: [gposingway]`. To change it, copy this file to lzshade's packs
-# folder as gposingway.yaml, which then replaces it. The settings at the top
-# apply everywhere; the `linux:` and `windows:` blocks replace them on that
-# system.
+# lzshade ships this pack. A game gets it when its file lists it in
+# `packs:`. To change it, copy this file to lzshade's packs folder as
+# gposingway.yaml, which then replaces it. The settings at the top apply
+# everywhere; the `linux:` and `windows:` blocks replace them on that system.
 
-# FFXIV, by its exe, and by its Steam app id.
+# The games it suits: `lzshade game add` lists it for FFXIV, by its exe or
+# its Steam app id.
 games:
   exe: [ffxiv_dx11.exe]
   steam: [39210]

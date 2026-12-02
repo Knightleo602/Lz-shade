@@ -11,9 +11,9 @@ name: Final Fantasy XIV
 # to it, as dxgi.dll.
 exe: game/ffxiv_dx11.exe
 
-# gposingway's shaders and presets come from lzshade's built-in gposingway
-# pack, which knows FFXIV by its exe; `skip_packs: [gposingway]` turns it
-# off for this game.
+# Shader packs this game gets, by name: gposingway's shaders and presets,
+# from lzshade's built-in gposingway pack.
+packs: [gposingway]
 
 # Extra shader repositories from GitHub; `lzshade repo add` adds to this.
 repos: []
