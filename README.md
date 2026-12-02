@@ -3,7 +3,8 @@
 A lazy ReShade and shader manager for Windows games, under Wine or Proton on
 Linux and natively on Windows.
 
-- Installs ReShade (the add-on build) next to the game's exe as `dxgi.dll`.
+- Installs ReShade (the add-on build) next to the game's exe, for Direct3D
+  9 to 12 and OpenGL games, 32 or 64-bit.
 - On Linux, puts Microsoft's `d3dcompiler_47.dll` into the game's Wine prefix.
 - Keeps shaders current: release-based shader packs (like
   [gposingway](https://github.com/gposingway/gposingway)) and any GitHub
@@ -20,7 +21,7 @@ it.
 | | |
 |---|---|
 | Commands | `status`, `install`, `update`, `uninstall`, `game`, `repo`, `backup`, `auto-update` |
-| Graphics APIs | 64-bit Direct3D 10, 11 and 12 only. Not Direct3D 9, OpenGL, Vulkan or 32-bit games. |
+| Graphics APIs | Direct3D 9, 10, 11 and 12 and OpenGL, 32 and 64-bit. Not Vulkan ([details](#graphics-apis)). |
 | Linux | Tested in game with FFXIV, including the game-start update. |
 | Windows | Built and tested under Wine and in CI. Not yet tried with a game on real Windows ([details](#windows)). |
 
@@ -101,13 +102,14 @@ Each game has one file, `<id>.yaml`, in lzshade's games folder
 - **The id is optional** with a place: without one, it's made from the game's
   name (`granblue-fantasy-relink`). Give one to pick a shorter name.
 
-Without a ready-made file, lzshade picks the exe that imports Direct3D 10, 11
-or 12, skipping launchers, updaters and crash reporters (`--exe` picks
-another; `--name` sets the name). The game starts on the shader packs that
-suit it (see [Shader packs](#shader-packs)), or on ReShade's standard effects
+Without a ready-made file, lzshade picks the exe that imports Direct3D 9 to
+12 or OpenGL, skipping launchers, updaters and crash reporters (`--exe` picks
+another; `--name` sets the name; `--api` and `--bits` write the graphics API
+and bitness into the file). The game starts on the shader packs that suit it
+(see [Shader packs](#shader-packs)), or on ReShade's standard effects
 ([crosire/reshade-shaders](https://github.com/crosire/reshade-shaders)) if
-none do. Proton already prefers a native `dxgi.dll`, so no launch options are
-needed.
+none do. Some games need a Wine launch option, which `install` and `status`
+show ([Graphics APIs](#graphics-apis)).
 
 `lzshade game remove <id>` deletes a game's file once it's uninstalled.
 
@@ -116,6 +118,8 @@ needed.
 ```yaml
 name: Some Game
 exe: Binaries/Win64/SomeGame.exe  # relative to the install folder; ReShade goes next to it
+api: dxgi                         # dxgi (Direct3D 10-12), d3d9, opengl, vulkan
+bits: 64                          # 32 or 64 (defaults: see Graphics APIs)
 
 locate:                           # exactly one of steam, install_dir, script
   steam: 123456                   # Steam library, with Proton's prefix
@@ -123,7 +127,7 @@ locate:                           # exactly one of steam, install_dir, script
   # script: |                       must print install_dir=... and prefix=...
   # prefix: ~/Games/some-game/pfx   overrides the prefix found by the others
 
-d3dcompiler: true                 # Linux only: put the native d3dcompiler_47.dll in the
+d3dcompiler: true                 # Linux only: native d3dcompiler_47.dll in the
                                   # Wine prefix (default)
 packs: [gposingway]               # shader packs this game gets, by name
 
@@ -185,6 +189,47 @@ windows:
 Each system only reads its own block, but unknown keys are reported in
 both. `lzshade repo add` and `repo remove` edit the top-level `repos:` list;
 if this system's block has its own `repos:`, edit that one by hand.
+
+### Graphics APIs
+
+ReShade goes next to the game's exe under the name of the system DLL it
+stands in for, as its 32 or 64-bit build:
+
+| `api:` | ReShade's DLL | d3dcompiler_47 (Linux) | Wine launch option (Linux) |
+|---|---|---|---|
+| `dxgi` (Direct3D 10–12) | `dxgi.dll` | Needed | None: DXVK has Wine load it |
+| `d3d9` (Direct3D 9) | `d3d9.dll` | Needed | None under Proton; elsewhere `d3d9=n,b` |
+| `opengl` | `opengl32.dll` | Not needed | `opengl32=n,b` |
+| `vulkan` | Not supported | | |
+
+- **Which API and bitness.** The game file's `api:` and `bits:` come first,
+  then what lzshade installed into that game folder before, so an install
+  never switches by itself. Otherwise the exe decides: its header says 32 or
+  64-bit, and the DLLs it imports say the API. An exe that imports none is
+  taken as Direct3D 10–12, and `install` and `status` say so. Setting `api:`
+  for an installed game moves ReShade at the next update, and its old DLL
+  goes into the backup.
+- **32-bit games** get `ReShade32.dll` and `lzshade.addon32`. Under Wine,
+  Direct3D needs Microsoft's 32-bit `d3dcompiler_47.dll` in the prefix's
+  `syswow64` (`system32` in a 32-bit prefix), which lzshade doesn't install
+  yet: `winetricks d3dcompiler_47` or, for a Proton game,
+  `protontricks <app id> d3dcompiler_47` puts it there. Until then `install`
+  stops and says so, unless the file has `d3dcompiler: false`.
+- **Wine launch options.** Without an override, Wine loads its own
+  `d3d9.dll` and `opengl32.dll` instead of the game folder's. lzshade doesn't
+  edit the prefix's registry. `install`, `update` and `status` show the
+  option to add, such as `WINEDLLOVERRIDES="opengl32=n,b" %command%` in
+  Steam's launch options. None is shown when the prefix already prefers the
+  native DLL (`winecfg`'s Libraries tab, for the game's exe or for all), or
+  for `d3d9.dll` under Proton, which sets DXVK's d3d9 native. Wine
+  development releases from 11.9 load a game-folder DLL that isn't
+  Microsoft's first anyway; the option does no harm there.
+- **Vulkan** isn't supported. ReShade hooks Vulkan through a Vulkan layer
+  registered in the Windows registry. Under Wine and Proton the game's Vulkan
+  calls go to Linux's own Vulkan loader, which doesn't load Windows layers;
+  [vkBasalt](https://github.com/DadSchoorse/vkBasalt) is the Linux
+  alternative. On Windows the layer would load into every Vulkan program, so
+  lzshade leaves it to ReShade's own installer.
 
 ### Hooks
 
@@ -300,7 +345,7 @@ those again makes its effects show up twice in ReShade.
 
 `lzshade update` checks reshade.me, each pack and each repo, and installs
 whatever is newer. It also repairs anything that went missing since the
-install: `dxgi.dll`, the shader and preset folders, `ReShade.ini`, and the
+install: ReShade's DLL, the shader and preset folders, `ReShade.ini`, and the
 native `d3dcompiler_47.dll` when Wine has put its own copy back. Nothing is
 downloaded when everything is current.
 
@@ -318,8 +363,9 @@ game-start update is on (`lzshade auto-update off` first).
 
 ### Updating at game start
 
-`lzshade install` puts `lzshade.addon64` in the game folder. ReShade loads it
-however the game is started. The add-on runs lzshade and holds ReShade back
+`lzshade install` puts lzshade's add-on in the game folder: `lzshade.addon64`,
+or `lzshade.addon32` for a 32-bit game. ReShade loads it however the game is
+started. The add-on runs lzshade and holds ReShade back
 from loading shaders until lzshade is done, so nothing reads the shader
 folders while they change. lzshade installs its own add-on first, then packs,
 then repos, then ReShade.
@@ -330,7 +376,7 @@ then repos, then ReShade.
 | An update is already downloaded | A progress window shows while it installs (seconds); the result appears in the top-right corner |
 | An update needs downloading | It downloads in the background and goes in at the next start |
 | The check takes over 10 seconds | The game carries on; anything new goes in at the next start |
-| A new `dxgi.dll`, add-on or d3dcompiler_47 | Takes effect at the next start, since the running ones are loaded |
+| A new ReShade DLL, add-on or d3dcompiler_47 | Takes effect at the next start, since the running ones are loaded |
 
 - New shaders are unpacked into `.lzshade-staging` in the game folder and
   swapped in once complete, so an interrupted update leaves the old ones.
@@ -352,7 +398,7 @@ Each install, update or uninstall that replaces something saves a backup in
 the game folder's `.lzshade-backup` (the newest three are kept). A backup
 holds only what can't be downloaded again:
 
-- ReShade's `dxgi.dll`
+- ReShade's DLL, and a DLL of the same name it replaced
 - a pack's folders that hold your own edits (like gposingway's presets)
 - files you added to a pack's other folders
 
@@ -370,15 +416,15 @@ Files it merged into folders where nothing was replaced stay. Run
 
 `lzshade uninstall`:
 
-- moves ReShade's files into `.lzshade-backup`: `dxgi.dll`, `lzshade.addon64`,
-  `lzshade-shaders`, `ReShade.ini`, `ReShadePreset.ini`, `ReShade.log`, and
-  each pack's folders and files
+- moves ReShade's files into `.lzshade-backup`: its DLL (under the name it
+  was installed as), lzshade's add-on, `lzshade-shaders`, `ReShade.ini`,
+  `ReShadePreset.ini`, `ReShade.log`, and each pack's folders and files
 - puts Wine's own `d3dcompiler_47.dll` back
 - runs the game's `after_uninstall` hook last
 
 It only touches the game folder lzshade installed into. It leaves alone a
-`dxgi.dll` that isn't ReShade, a native d3dcompiler lzshade didn't install,
-and screenshots.
+DLL under ReShade's name that isn't ReShade, a native d3dcompiler lzshade
+didn't install, and screenshots.
 
 `lzshade uninstall --purge` deletes those files instead, along with every
 backup and ReShade's compiled-shader cache in the prefix. Once no other game
@@ -419,6 +465,8 @@ What else differs:
 
 - No Wine prefix, so no d3dcompiler_47 step (Windows ships the DLL).
   `--prefix` and `locate: prefix` aren't used.
+- A game loads ReShade's DLL from its own folder first, so no launch options
+  are needed. Vulkan isn't supported ([Graphics APIs](#graphics-apis)).
 - Steam is found through the registry, or `C:\Program Files (x86)\Steam`.
 - Scripts run with Windows PowerShell. A file's `shell:` can pick another,
   like `[cmd, /C]`.
@@ -448,16 +496,17 @@ None of this has been tried.
 This follows the XIVLauncher developers' Linux recommendation for FFXIV and
 works the same for other games.
 
-- **ReShade** goes next to the game's exe as `dxgi.dll`. XIVLauncher and
-  Proton already load it ahead of DXVK, so `WINEDLLOVERRIDES` is left alone.
-  The version is the latest on reshade.me unless pinned. The DLL is read
-  straight out of the official installer, a .NET program with a zip appended,
-  so nothing runs under Wine.
-- **d3dcompiler_47.dll** goes into the prefix's `system32`, with Wine's copy
-  backed up. It comes from Mozilla's Firefox 62.0.3 zip (the same DLL
-  winetricks uses) and is checked against pinned SHA-256 hashes. Wine loads
-  it without an override. Wine may restore its own copy when the launcher or
-  Proton updates, so every update checks again.
+- **ReShade** goes next to the game's exe under the name its graphics API
+  needs ([Graphics APIs](#graphics-apis)). The version is the latest on
+  reshade.me unless pinned. The DLL, `ReShade32.dll` or `ReShade64.dll`, is
+  read straight out of the official installer, a .NET program with a zip
+  appended, so nothing runs under Wine.
+- **d3dcompiler_47.dll** goes into the prefix's `system32` for a 64-bit
+  Direct3D game, with Wine's copy backed up. It comes from Mozilla's Firefox
+  62.0.3 zip (the same DLL winetricks uses) and is checked against pinned
+  SHA-256 hashes. Wine loads it without an override. Wine may restore its
+  own copy when the launcher or Proton updates, so every update checks again.
+  OpenGL doesn't use it, and a 32-bit game's is put in by hand for now.
 - **Shaders and presets** come from the game's packs and repos. For FFXIV
   that's gposingway: only `reshade-shaders/` and `reshade-presets/` are taken
   from its zip, retired files are left out, and an existing `ReShade.ini` is
@@ -478,7 +527,7 @@ its data folder.
 - **Zips can't write outside their target.** Entries with absolute paths or
   `..` are refused, and symlinks in zips are skipped.
 - **The add-on runs what `[LZSHADE] Command` names.** Anyone who can edit the
-  game's `ReShade.ini` could already replace `dxgi.dll`, so this adds no new
+  game's `ReShade.ini` could already replace ReShade's DLL, so this adds no new
   risk, but keep the game folder writable only by you.
 
 ## Build
@@ -562,7 +611,7 @@ release. Shared set-up (Rust, mingw-w64, musl, caching) lives in
 |---|---|
 | `games/` | Game files lzshade ships, embedded in the binary |
 | `packs/` | Shader packs lzshade ships, embedded in the binary |
-| `crates/core` | The library: game files, hooks, finding games, ReShade, d3dcompiler, packs, repos, state. `platform/` holds what differs between Linux and Windows. |
+| `crates/core` | The library: game files, hooks, finding games, graphics APIs, ReShade, d3dcompiler, packs, repos, state. `platform/` holds what differs between Linux and Windows. |
 | `crates/cli` | The `lzshade` command: `commands/` (one module per subcommand), `launch.rs` (game-start update), `background.rs`, `output.rs` |
 | `addon/` | The game-start ReShade add-on (C++) with ReShade's API headers and Dear ImGui's header. `addon/tests/` tests it under Wine. |
 | `.github/` | CI, the release build and releases (`workflows/`), and their shared set-up (`actions/`) |
