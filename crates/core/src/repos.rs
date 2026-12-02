@@ -3,10 +3,14 @@
 //! (see [`crate::games`]).
 //!
 //! Each repo's `Shaders` and `Textures` folders go into the game folder as
-//! `lzshade-shaders/Shaders/<name>` and `lzshade-shaders/Textures/<name>`.
-//! That's apart from packs' folders (like `reshade-shaders`), so a pack
-//! update never removes them, and ReShade finds them through search paths
-//! lzshade adds to ReShade.ini.
+//! `lzshade-shaders/Shaders/<name>` and `lzshade-shaders/Textures/<name>`,
+//! and a `ComputeShaders` folder beside its `Shaders` goes into
+//! `lzshade-shaders/ComputeShaders/<name>`. That's apart from packs' folders
+//! (like `reshade-shaders`), so a pack update never removes them, and ReShade
+//! finds them through search paths lzshade adds to ReShade.ini. Compute
+//! shaders get a search path of their own, added only for games whose API
+//! runs them: under Direct3D 9, ReShade would list each one as failing to
+//! compile.
 //!
 //! Repos are downloaded on this machine straight from GitHub, as zips of a
 //! commit, so git isn't needed and nothing is re-hosted. lzshade follows each
@@ -18,6 +22,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::renderer::GraphicsApi;
 use crate::report::Reporter;
 use crate::reshade::SearchPaths;
 use crate::{archive, download, fsutil, paths};
@@ -25,7 +30,11 @@ use crate::{archive, download, fsutil, paths};
 /// The folder in the game folder holding every repo's files.
 pub const DIR: &str = "lzshade-shaders";
 
+/// The folder in [`DIR`] holding every repo's compute shaders.
+const COMPUTE_DIR: &str = "ComputeShaders";
+
 const EFFECT_PATH: &str = r".\lzshade-shaders\Shaders\**";
+const COMPUTE_PATH: &str = r".\lzshade-shaders\ComputeShaders\**";
 const TEXTURE_PATH: &str = r".\lzshade-shaders\Textures\**";
 
 /// A GitHub repository to install shaders from.
@@ -228,6 +237,20 @@ pub fn textures_dir(name: &str) -> PathBuf {
     Path::new(DIR).join("Textures").join(name)
 }
 
+/// Where a repo's compute shaders go, relative to the game folder.
+pub fn compute_shaders_dir(name: &str) -> PathBuf {
+    Path::new(DIR).join(COMPUTE_DIR).join(name)
+}
+
+/// Every folder a repo's files go in, relative to the game folder.
+fn dirs(name: &str) -> [PathBuf; 3] {
+    [
+        shaders_dir(name),
+        compute_shaders_dir(name),
+        textures_dir(name),
+    ]
+}
+
 /// Whether the repo's effects are in the game folder.
 pub fn is_present(game_dir: &Path, name: &str) -> bool {
     game_dir.join(shaders_dir(name)).is_dir()
@@ -236,12 +259,13 @@ pub fn is_present(game_dir: &Path, name: &str) -> bool {
 /// Replaces the repo's files in the game folder with the zip's. Returns how
 /// many files were written.
 ///
-/// The zip's shallowest `Shaders` folder (any case) is taken as the effects
-/// and its shallowest `Textures` folder as the textures; the rest is ignored.
+/// The zip's shallowest `Shaders` folder (any case) is taken as the effects,
+/// a `ComputeShaders` folder beside it as the compute shaders, and the
+/// shallowest `Textures` folder as the textures; the rest is ignored.
 /// They're unpacked into a staging folder first and swapped in at the end,
 /// so an update that's cut short leaves the previous files in place.
 pub fn extract(zip: &Path, game_dir: &Path, name: &str, reporter: &dyn Reporter) -> Result<usize> {
-    let (shaders, textures) = layout(zip, name)?;
+    let layout = layout(zip, name)?;
 
     reporter.step(&format!("Extracting {name}"));
     let staging = fsutil::fresh_staging(game_dir)?;
@@ -249,17 +273,20 @@ pub fn extract(zip: &Path, game_dir: &Path, name: &str, reporter: &dyn Reporter)
         zip,
         &staging,
         |inner| {
-            if let Ok(rest) = inner.strip_prefix(&shaders) {
-                return Some(shaders_dir(name).join(rest));
+            let from = |dir: Option<&Path>| inner.strip_prefix(dir?).ok();
+            if let Some(rest) = from(Some(&layout.shaders)) {
+                Some(shaders_dir(name).join(rest))
+            } else if let Some(rest) = from(layout.compute.as_deref()) {
+                Some(compute_shaders_dir(name).join(rest))
+            } else {
+                from(layout.textures.as_deref()).map(|rest| textures_dir(name).join(rest))
             }
-            let rest = inner.strip_prefix(textures.as_deref()?).ok()?;
-            Some(textures_dir(name).join(rest))
         },
         reporter,
     )?;
 
     remove_files(game_dir, name)?;
-    for dir in [shaders_dir(name), textures_dir(name)] {
+    for dir in dirs(name) {
         let from = staging.join(&dir);
         if from.symlink_metadata().is_err() {
             continue;
@@ -279,18 +306,54 @@ pub fn check_layout(zip: &Path, name: &str) -> Result<()> {
     layout(zip, name).map(|_| ())
 }
 
-/// The zip's `Shaders` folder and, if it has one, its `Textures` folder.
-fn layout(zip: &Path, name: &str) -> Result<(PathBuf, Option<PathBuf>)> {
-    let entries = archive::entry_names(zip)?;
-    let Some(shaders) = shallowest_dir(&entries, "shaders") else {
+/// Where a repo's folders are in its zip.
+#[derive(Debug, PartialEq, Eq)]
+struct Layout {
+    shaders: PathBuf,
+    /// A `ComputeShaders` folder beside `shaders`. One inside it is already
+    /// part of the effects.
+    compute: Option<PathBuf>,
+    textures: Option<PathBuf>,
+}
+
+fn layout(zip: &Path, name: &str) -> Result<Layout> {
+    let Some(layout) = layout_of(&archive::entry_names(zip)?) else {
         bail!("{name} has no Shaders folder, so ReShade wouldn't find any effects in it");
     };
-    Ok((shaders, shallowest_dir(&entries, "textures")))
+    Ok(layout)
+}
+
+/// The layout of a zip with these entries, or `None` without a `Shaders`
+/// folder.
+fn layout_of(entries: &[PathBuf]) -> Option<Layout> {
+    let shaders = shallowest_dir(entries, "shaders")?;
+    Some(Layout {
+        compute: beside(entries, &shaders, "computeshaders"),
+        textures: shallowest_dir(entries, "textures"),
+        shaders,
+    })
+}
+
+/// The folder called `name` (any case) next to `dir` among the zip's
+/// entries.
+fn beside(entries: &[PathBuf], dir: &Path, name: &str) -> Option<PathBuf> {
+    let parent = dir.parent()?;
+    entries.iter().find_map(|entry| {
+        let mut components = entry.strip_prefix(parent).ok()?.components();
+        let folder = components.next()?;
+        // Like `shallowest_dir`, only a folder with something in it counts.
+        components.next()?;
+        folder
+            .as_os_str()
+            .to_str()?
+            .eq_ignore_ascii_case(name)
+            .then(|| parent.join(folder))
+    })
 }
 
 /// Deletes the repo's files from the game folder.
 pub fn remove_files(game_dir: &Path, name: &str) -> Result<()> {
-    for dir in [shaders_dir(name), textures_dir(name)] {
+    for dir in dirs(name) {
         let path = game_dir.join(dir);
         if path.symlink_metadata().is_ok() {
             fsutil::remove_path(&path)?;
@@ -319,10 +382,20 @@ fn shallowest_dir(entries: &[PathBuf], name: &str) -> Option<PathBuf> {
         .min_by_key(|dir| dir.components().count())
 }
 
-/// The search paths ReShade needs for the repos' folders.
-pub fn search_paths() -> SearchPaths {
+/// The search paths ReShade needs for the repos' folders in `game_dir`.
+///
+/// The compute shaders' path is only included when a repo has put some in
+/// and the game's API runs them: ReShade reports every compute shader as
+/// failing under Direct3D 9, and a path to a folder that isn't there only
+/// earns a warning in its log.
+pub fn search_paths(game_dir: &Path, api: GraphicsApi) -> SearchPaths {
+    let mut effects = vec![EFFECT_PATH.to_owned()];
+    let compute = game_dir.join(DIR).join(COMPUTE_DIR);
+    if api.runs_compute_shaders() && fs::read_dir(compute).is_ok_and(|mut d| d.next().is_some()) {
+        effects.push(COMPUTE_PATH.to_owned());
+    }
     SearchPaths {
-        effects: vec![EFFECT_PATH.to_owned()],
+        effects,
         textures: vec![TEXTURE_PATH.to_owned()],
     }
 }
@@ -379,6 +452,150 @@ mod tests {
             Some(PathBuf::from("SweetFX-abc/textures"))
         );
         assert_eq!(shallowest_dir(&entries, "presets"), None);
+    }
+
+    fn paths(entries: &[&str]) -> Vec<PathBuf> {
+        entries.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn takes_compute_shaders_beside_the_shaders_folder() {
+        let layout = layout_of(&paths(&[
+            "GShade-abc/Shaders/SMAA.fx",
+            "GShade-abc/computeshaders/BilateralCS.fx",
+            "GShade-abc/Textures/AreaTex.png",
+            "GShade-abc/Fonts/font.ttf",
+        ]))
+        .unwrap();
+        assert_eq!(
+            layout,
+            Layout {
+                shaders: PathBuf::from("GShade-abc/Shaders"),
+                compute: Some(PathBuf::from("GShade-abc/computeshaders")),
+                textures: Some(PathBuf::from("GShade-abc/Textures")),
+            }
+        );
+
+        // Inside the Shaders folder, they're installed with the effects.
+        let inside = layout_of(&paths(&[
+            "r-abc/Shaders/x.fx",
+            "r-abc/Shaders/ComputeShaders/y.fx",
+        ]))
+        .unwrap();
+        assert_eq!(inside.compute, None);
+        // Anywhere else, they belong to something other than the effects.
+        let elsewhere = layout_of(&paths(&[
+            "r-abc/Shaders/x.fx",
+            "r-abc/docs/ComputeShaders/y.fx",
+        ]))
+        .unwrap();
+        assert_eq!(elsewhere.compute, None);
+        // Even when that's shallower than the one beside the effects.
+        let deeper = layout_of(&paths(&[
+            "r-abc/ComputeShaders/old.fx",
+            "r-abc/src/Shaders/x.fx",
+            "r-abc/src/ComputeShaders/y.fx",
+        ]))
+        .unwrap();
+        assert_eq!(
+            deeper.compute,
+            Some(PathBuf::from("r-abc/src/ComputeShaders"))
+        );
+        // Shaders at the top of the zip.
+        let top = layout_of(&paths(&["Shaders/x.fx", "ComputeShaders/y.fx"])).unwrap();
+        assert_eq!(top.compute, Some(PathBuf::from("ComputeShaders")));
+        // Compute shaders alone aren't enough to install a repo.
+        assert_eq!(layout_of(&paths(&["r-abc/ComputeShaders/y.fx"])), None);
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lzshade-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    struct Quiet;
+    impl Reporter for Quiet {
+        fn step(&self, _: &str) {}
+    }
+
+    #[test]
+    fn extracts_and_removes_compute_shaders() {
+        use std::io::Write;
+
+        let dir = temp_dir("repo-compute");
+        let zip_path = dir.join("gshade.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for name in [
+            "GShade-abc/Shaders/SMAA.fx",
+            "GShade-abc/ComputeShaders/BilateralCS.fx",
+            "GShade-abc/Textures/AreaTex.png",
+            "GShade-abc/Fonts/font.ttf",
+        ] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(name.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+
+        let game = dir.join("game");
+        fs::create_dir_all(&game).unwrap();
+        assert_eq!(extract(&zip_path, &game, "gshade", &Quiet).unwrap(), 3);
+        let shaders = game.join(DIR).join("Shaders/gshade/SMAA.fx");
+        let compute = game.join(DIR).join("ComputeShaders/gshade/BilateralCS.fx");
+        let texture = game.join(DIR).join("Textures/gshade/AreaTex.png");
+        for file in [&shaders, &compute, &texture] {
+            assert!(file.is_file(), "{} is missing", file.display());
+        }
+        assert!(!game.join(DIR).join("Fonts").exists());
+
+        // An update swaps every folder; a file gone from the repo goes too.
+        fs::write(compute.with_file_name("Retired.fx"), "").unwrap();
+        extract(&zip_path, &game, "gshade", &Quiet).unwrap();
+        assert!(compute.is_file());
+        assert!(!compute.with_file_name("Retired.fx").exists());
+
+        // A commit that drops the compute shaders takes them out.
+        let without = dir.join("without-compute.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&without).unwrap());
+        zip.start_file("GShade-def/Shaders/SMAA.fx", options)
+            .unwrap();
+        zip.finish().unwrap();
+        extract(&without, &game, "gshade", &Quiet).unwrap();
+        assert!(shaders.is_file());
+        assert!(!game.join(compute_shaders_dir("gshade")).exists());
+        assert!(!game.join(textures_dir("gshade")).exists());
+        extract(&zip_path, &game, "gshade", &Quiet).unwrap();
+
+        remove_files(&game, "gshade").unwrap();
+        for file in [&shaders, &compute, &texture] {
+            assert!(!file.exists(), "{} is still there", file.display());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn adds_the_compute_path_only_where_it_runs() {
+        let game = temp_dir("repo-compute-paths");
+        let compute_path = COMPUTE_PATH.to_owned();
+        let has_compute = |api| search_paths(&game, api).effects.contains(&compute_path);
+
+        // No repo has put compute shaders in.
+        assert!(!has_compute(GraphicsApi::Dxgi));
+        fs::create_dir_all(game.join(DIR).join(COMPUTE_DIR)).unwrap();
+        assert!(!has_compute(GraphicsApi::Dxgi));
+
+        fs::create_dir_all(game.join(compute_shaders_dir("gshade"))).unwrap();
+        assert!(has_compute(GraphicsApi::Dxgi));
+        assert!(has_compute(GraphicsApi::OpenGl));
+        assert!(!has_compute(GraphicsApi::D3d9));
+        // The effects and textures are there either way.
+        let d3d9 = search_paths(&game, GraphicsApi::D3d9);
+        assert_eq!(d3d9.effects, [EFFECT_PATH]);
+        assert_eq!(d3d9.textures, [TEXTURE_PATH]);
+        fs::remove_dir_all(&game).unwrap();
     }
 
     #[test]

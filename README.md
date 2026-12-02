@@ -342,9 +342,13 @@ lzshade repo remove sweetfx
 
 - Each repo's `Shaders` and `Textures` folders go into
   `lzshade-shaders/Shaders/<name>` and `lzshade-shaders/Textures/<name>` in
-  the game folder. They're kept apart from packs' folders, so a pack update
-  never removes them.
-- lzshade adds `lzshade-shaders` to ReShade's search paths.
+  the game folder. A `ComputeShaders` folder next to its `Shaders` goes into
+  `lzshade-shaders/ComputeShaders/<name>`. They're kept apart from packs'
+  folders, so a pack update never removes them.
+- lzshade adds `lzshade-shaders` to ReShade's search paths. Compute shaders
+  get their own path, added only where ReShade runs them: not for Direct3D 9
+  games. Direct3D 10 can't run them either, but lzshade can't tell it apart
+  from 11 and 12, so a Direct3D 10 game lists them as failing.
 - It follows the latest commit on the default branch (`--branch` picks
   another) and downloads it as a zip, so git isn't needed.
 - `repo add` checks that the repo has a `Shaders` folder before saving it.

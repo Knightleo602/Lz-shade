@@ -25,7 +25,7 @@ use crate::games::IniSetting;
 use crate::hooks::{self, Hook};
 use crate::packs::{self, Pack, Release};
 use crate::pe::Bitness;
-use crate::renderer::Renderer;
+use crate::renderer::{GraphicsApi, Renderer};
 use crate::report::Reporter;
 use crate::repos::{self, Repo};
 use crate::reshade::{self, Installed, SearchPaths};
@@ -477,7 +477,8 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
             }
         })
         .collect();
-    let search_paths = reshade::missing_search_paths(&game_dir, &wanted_search_paths(install))?;
+    let search_paths =
+        reshade::missing_search_paths(&game_dir, &wanted_search_paths(install, renderer.api))?;
     let reshade_ini = missing_ini_settings(&game_dir, &install.reshade_ini)?;
 
     Ok(Plan {
@@ -695,7 +696,7 @@ pub fn apply(
         repos_installed.push(repo.repo.name.clone());
     }
     if changing {
-        reshade::add_search_paths(&game_dir, &wanted_search_paths(install))?;
+        reshade::add_search_paths(&game_dir, &wanted_search_paths(install, plan.renderer.api))?;
     }
     state
         .repos
@@ -789,11 +790,12 @@ pub fn apply(
     })
 }
 
-/// The search paths ReShade needs for the game's repos and packs.
-fn wanted_search_paths(install: &GameInstall) -> SearchPaths {
+/// The search paths ReShade needs for the game's repos and packs, for a
+/// game using `api`.
+fn wanted_search_paths(install: &GameInstall, api: GraphicsApi) -> SearchPaths {
     let mut wanted = SearchPaths::default();
     if !install.repos.is_empty() {
-        wanted.extend(&repos::search_paths());
+        wanted.extend(&repos::search_paths(&install.game_dir(), api));
     }
     for pack in &install.packs {
         wanted.extend(&pack.search_paths);
