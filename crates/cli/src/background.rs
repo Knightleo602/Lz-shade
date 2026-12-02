@@ -19,7 +19,7 @@ pub fn start(install: &GameInstall) -> Result<()> {
         println!("A download is already running in the background.");
         return Ok(());
     }
-    let log_path = paths::data_dir()?.join("download.log");
+    let log_path = paths::download_log()?;
     let log =
         File::create(&log_path).with_context(|| format!("creating {}", log_path.display()))?;
     let exe = std::env::current_exe().context("finding the lzshade binary")?;
@@ -66,12 +66,29 @@ pub fn download(install: &GameInstall) -> Result<()> {
     Ok(())
 }
 
-/// The lock a background download holds, so two never run at once.
-fn lock() -> Result<File> {
-    let dir = paths::data_dir()?;
-    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let path = dir.join("download.lock");
+/// The lock a download into lzshade's cache holds, so two never write the
+/// same file at once.
+pub fn lock() -> Result<File> {
+    let path = paths::download_lock()?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
     File::create(&path).with_context(|| format!("opening {}", path.display()))
+}
+
+/// Takes the download lock for an install or update, waiting for a
+/// background download to finish first rather than writing the same files
+/// at the same time. Held until the returned file is dropped.
+pub fn wait_for_downloads() -> Result<File> {
+    let lock = lock()?;
+    if lock.try_lock().is_err() {
+        println!(
+            "Waiting for a background download to finish (see {})...",
+            paths::download_log()?.display()
+        );
+        lock.lock().context("waiting for the background download")?;
+    }
+    Ok(lock)
 }
 
 fn running() -> Result<bool> {

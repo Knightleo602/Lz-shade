@@ -9,11 +9,13 @@ use lzshade_core::install::{
 };
 use lzshade_core::{addon, d3dcompiler, ini, platform, repos, reshade};
 
+use crate::background::wait_for_downloads;
 use crate::commands::auto_update::addon_missing_note;
 use crate::output::{TermReporter, command_for, row};
 
 pub fn run(overrides: &Overrides, force: bool, reshade_version: Option<String>) -> Result<()> {
     let install = game::detect(overrides)?;
+    let _downloads = wait_for_downloads()?;
     let options = install::Options {
         force,
         reshade: reshade_version.map_or(ReshadeChoice::Latest, ReshadeChoice::Pin),

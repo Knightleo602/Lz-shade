@@ -1,6 +1,6 @@
-//! Extra shader repositories from GitHub, on top of gposingway for FFXIV and
-//! on their own for other games. Each game has its own list, kept in
-//! games.json (see [`crate::games`]).
+//! Extra shader repositories from GitHub, on top of a game's shader packs or
+//! on their own. Each game has its own list, the `repos:` list in its file
+//! (see [`crate::games`]).
 //!
 //! Each repo's `Shaders` and `Textures` folders go into the game folder as
 //! `lzshade-shaders/Shaders/<name>` and `lzshade-shaders/Textures/<name>`.
@@ -108,6 +108,8 @@ pub fn parse_github(input: &str) -> Option<(String, String)> {
 
 fn is_github_name(s: &str) -> bool {
     !s.is_empty()
+        && s != "."
+        && s != ".."
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
@@ -343,6 +345,8 @@ mod tests {
         assert_eq!(parse_github("https://github.com/CeeJayDK"), None);
         assert_eq!(parse_github("https://github.com/a/b/tree/main"), None);
         assert_eq!(parse_github("a/../b"), None);
+        assert_eq!(parse_github("../.."), None);
+        assert_eq!(parse_github("github.com/owner/."), None);
     }
 
     #[test]

@@ -354,8 +354,10 @@ fn parse_release(stdout: &str) -> Result<Release> {
     {
         bail!("it printed version {version:?}; use letters, digits and . - _ +");
     }
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        bail!("it printed url {url:?}, which isn't a web address");
+    // Pack zips carry no checksum, so HTTPS is what keeps them from being
+    // swapped on the way.
+    if !url.starts_with("https://") {
+        bail!("it printed url {url:?}; it should be an https:// address");
     }
     Ok(Release {
         version,
@@ -388,18 +390,51 @@ pub fn fetch(pack: &Pack, release: &Release, reporter: &dyn Reporter) -> Result<
     archive::open(&zip)
         .with_context(|| format!("{} {}'s download isn't a zip", pack.name, release.version))?;
 
-    let prefix = format!("{}-", pack.name);
+    let others = known_names();
     for entry in fs::read_dir(&cache).with_context(|| format!("listing {}", cache.display()))? {
         let path = entry?.path();
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        if name.starts_with(&prefix) && name.ends_with(".zip") && path != zip {
+        if path != zip && is_zip_of(name, &pack.name, &others) {
             fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
         }
     }
     Ok(zip)
+}
+
+/// Every pack name lzshade knows: the built-in ones and the user's files,
+/// readable or not.
+fn known_names() -> Vec<String> {
+    let mut names: Vec<String> = BUNDLED.iter().map(|(name, _)| (*name).to_owned()).collect();
+    if let Ok(entries) = paths::packs_dir().and_then(|dir| Ok(fs::read_dir(dir)?)) {
+        names.extend(entries.flatten().filter_map(|entry| {
+            let path = entry.path();
+            let is_yaml = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| matches!(ext, "yaml" | "yml"));
+            is_yaml.then(|| path.file_stem()?.to_str().map(str::to_owned))?
+        }));
+    }
+    names
+}
+
+/// Whether `file` in the cache is a zip of the pack called `pack`,
+/// `<pack>-<version>.zip`, rather than of another pack whose name starts the
+/// same way (`foo-hd-1.0.zip` belongs to `foo-hd`, not `foo`).
+fn is_zip_of(file: &str, pack: &str, others: &[String]) -> bool {
+    let is_named = |name: &str| {
+        file.strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .and_then(|rest| rest.strip_suffix(".zip"))
+            .is_some_and(|version| !version.is_empty())
+    };
+    is_named(pack)
+        && !others
+            .iter()
+            .any(|other| other.len() > pack.len() && is_named(other))
 }
 
 /// Extracts the pack's folders from its zip into `dest` (a staging folder),
@@ -746,6 +781,17 @@ mod tests {
     }
 
     #[test]
+    fn tells_apart_packs_with_similar_names() {
+        let others = ["foo".to_owned(), "foo-hd".to_owned()];
+        assert!(is_zip_of("foo-1.0.zip", "foo", &others));
+        assert!(!is_zip_of("foo-hd-1.0.zip", "foo", &others));
+        assert!(is_zip_of("foo-hd-1.0.zip", "foo-hd", &others));
+        assert!(!is_zip_of("foo-.zip", "foo", &others));
+        assert!(!is_zip_of("foobar-1.0.zip", "foo", &others));
+        assert!(!is_zip_of("ReShade64-6.8.0-Addon.dll", "foo", &others));
+    }
+
+    #[test]
     fn reads_what_check_scripts_print() {
         let release = parse_release(
             "fetching...\nversion=8.3.1\nurl = https://example.com/gposingway.zip\n\
@@ -764,7 +810,8 @@ mod tests {
 
         for (stdout, why) in [
             ("version=1\n", "should print"),
-            ("version=1\nurl=ftp://x/y.zip\n", "web address"),
+            ("version=1\nurl=ftp://x/y.zip\n", "https://"),
+            ("version=1\nurl=http://x/y.zip\n", "https://"),
             ("version=../../x\nurl=https://x/y.zip\n", "letters, digits"),
         ] {
             let err = format!("{:#}", parse_release(stdout).unwrap_err());

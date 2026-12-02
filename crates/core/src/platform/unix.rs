@@ -22,6 +22,9 @@ const COMM_LEN: usize = 15;
 /// are checked: a shell or editor that merely mentions the name in its
 /// arguments doesn't count.
 pub fn is_running(exe_name: &str) -> bool {
+    if exe_name.is_empty() {
+        return false;
+    }
     let Ok(entries) = fs::read_dir("/proc") else {
         return false;
     };
@@ -34,20 +37,34 @@ pub fn is_running(exe_name: &str) -> bool {
             return false;
         }
         let comm = fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
-        let cmdline = fs::read(entry.path().join("cmdline")).unwrap_or_default();
-        is_game_process(exe_name, &comm, &cmdline)
+        // comm is a few bytes; cmdline can be long, so it's only read when
+        // comm doesn't already say.
+        comm_matches(exe_name, &comm)
+            || argv0_matches(
+                exe_name,
+                &fs::read(entry.path().join("cmdline")).unwrap_or_default(),
+            )
     })
 }
 
 /// Checks a process's `/proc/<pid>/comm` and `/proc/<pid>/cmdline`.
+#[cfg(test)]
 fn is_game_process(exe_name: &str, comm: &str, cmdline: &[u8]) -> bool {
-    if exe_name.is_empty() {
-        return false;
-    }
+    comm_matches(exe_name, comm) || argv0_matches(exe_name, cmdline)
+}
+
+/// Whether `/proc/<pid>/comm` names `exe_name`, cut to the length Linux keeps.
+fn comm_matches(exe_name: &str, comm: &str) -> bool {
     let comm = comm.trim_end();
     let short = &exe_name.as_bytes()[..exe_name.len().min(COMM_LEN)];
-    if !comm.is_empty() && comm.as_bytes().eq_ignore_ascii_case(short) {
-        return true;
+    !exe_name.is_empty() && !comm.is_empty() && comm.as_bytes().eq_ignore_ascii_case(short)
+}
+
+/// Whether the program in `/proc/<pid>/cmdline` is `exe_name`, as a Linux
+/// or Windows path.
+fn argv0_matches(exe_name: &str, cmdline: &[u8]) -> bool {
+    if exe_name.is_empty() {
+        return false;
     }
     let argv0 = cmdline.split(|&b| b == 0).next().unwrap_or_default();
     let file_name = argv0

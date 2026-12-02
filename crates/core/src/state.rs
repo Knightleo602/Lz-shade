@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::paths;
+use crate::{fsutil, paths};
 
 /// The single record of state files from before lzshade looked after
 /// more than one game belonged to this game, the only one it supported then.
@@ -135,11 +135,7 @@ fn save_file(file: &StateFile) -> Result<()> {
     let path = paths::state_file()?;
     let dir = path.parent().context("state file has no parent folder")?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(file)?)
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
+    fsutil::write_atomic(&path, serde_json::to_string_pretty(file)?.as_bytes())
 }
 
 #[cfg(test)]

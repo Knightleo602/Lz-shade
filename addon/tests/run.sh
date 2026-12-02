@@ -37,6 +37,9 @@ cleanup() {
 	rm -rf "$work"
 }
 trap cleanup EXIT
+# dash skips the EXIT trap when interrupted; exiting runs it.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 [ -n "${LZSHADE_TEST_KEEP:-}" ] && trap - EXIT
 
 step() { printf '\n==> %s\n' "$*"; }
@@ -66,6 +69,7 @@ touch "$game/bin/TestGame.exe"
 step "Making a Wine prefix"
 WINEDLLOVERRIDES="mscoree,mshtml=" "$wine" wineboot -i >/dev/null 2>&1 || true
 "$wineserver" -w
+[ -d "$WINEPREFIX/drive_c" ] || fail "wineboot didn't create the prefix at $WINEPREFIX"
 
 step "Setting up a test game and pack"
 mkdir -p "$work/config/games" "$work/config/packs" "$work/data/cache"

@@ -18,7 +18,11 @@ fn main() {
 
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let addon = manifest.join("../../addon");
-    println!("cargo::rerun-if-changed={}", addon.display());
+    // What goes into the add-on, not its tests, so editing those doesn't
+    // rebuild lzshade.
+    for dir in ["src", "compat", "third_party"] {
+        println!("cargo::rerun-if-changed={}", addon.join(dir).display());
+    }
 
     let cxx = env::var("LZSHADE_ADDON_CXX").unwrap_or_else(|_| "x86_64-w64-mingw32-g++".into());
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
@@ -51,6 +55,13 @@ fn main() {
         .arg("-Wno-attributes")
         // No mingw runtime DLLs to ship next to the game.
         .args(["-static", "-static-libgcc", "-static-libstdc++"])
+        // ASLR and DEP, which newer binutils turn on anyway but older ones
+        // don't, and no link timestamp, so the same source builds the same
+        // add-on.
+        .args([
+            "-Wl,--dynamicbase,--nxcompat,--high-entropy-va",
+            "-Wl,--no-insert-timestamp",
+        ])
         .args([
             "-DNOMINMAX",
             "-DWIN32_LEAN_AND_MEAN",
