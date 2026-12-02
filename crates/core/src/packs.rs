@@ -3,9 +3,10 @@
 //! Each pack has a file of its own, apart from the games: lzshade ships some
 //! (`packs/` in its repository, built into the binary), and more can go in
 //! `~/.config/lzshade/packs/<name>.yaml`, where a file with a built-in
-//! pack's name replaces it. A pack file says which games it's for (by exe
-//! name, Steam app id or game id), so every game it matches gets it however
-//! the game was added; a game's file can turn one off with `skip_packs`.
+//! pack's name replaces it. A game gets the packs its file lists in
+//! `packs:`. A pack file can say which games it suits (by exe name, Steam
+//! app id or game id), which only suggests it: `lzshade game add` lists it
+//! for a game that matches.
 //!
 //! lzshade knows nothing about any one pack. A pack file has a `check`
 //! script that prints the latest release as `version=<v>` and `url=<zip>`
@@ -43,7 +44,7 @@ pub const BUNDLED: &[(&str, &str)] =
 pub struct Pack {
     /// How lzshade refers to it, and its cached zips' name: its file's name.
     pub name: String,
-    /// Which games get it.
+    /// Which games it suits, so `lzshade game add` can suggest it.
     pub games: GameMatch,
     /// The script that prints the latest release.
     pub check: String,
@@ -62,7 +63,8 @@ pub struct Pack {
     pub origin: Origin,
 }
 
-/// Which games a pack is for: any game matching one of these.
+/// Which games a pack suits: any game matching one of these. Only a
+/// suggestion; a game gets the packs its file lists.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GameMatch {
@@ -79,18 +81,17 @@ pub struct GameMatch {
 
 impl GameMatch {
     pub fn matches(&self, game: &GameConfig) -> bool {
-        self.exe
-            .iter()
-            .any(|exe| exe.eq_ignore_ascii_case(game.exe_name()))
-            || game
-                .locate
-                .steam
-                .is_some_and(|app_id| self.steam.contains(&app_id))
-            || self.id.contains(&game.id)
+        self.matches_parts(&game.id, game.exe_name(), game.locate.steam)
     }
 
-    fn is_empty(&self) -> bool {
-        self.exe.is_empty() && self.steam.is_empty() && self.id.is_empty()
+    /// [`matches`](Self::matches) for a game known by its id, exe name and
+    /// Steam app id.
+    pub(crate) fn matches_parts(&self, id: &str, exe_name: &str, steam: Option<u32>) -> bool {
+        self.exe
+            .iter()
+            .any(|exe| exe.eq_ignore_ascii_case(exe_name))
+            || steam.is_some_and(|app_id| self.steam.contains(&app_id))
+            || self.id.iter().any(|wanted| wanted == id)
     }
 }
 
@@ -212,7 +213,7 @@ impl RawPack {
     }
 
     fn checked(self, name: &str, origin: Origin, os: Os) -> Result<Pack> {
-        let games = required(self.games, "games", os)?;
+        let games = self.games.unwrap_or_default();
         let games = GameMatch {
             exe: games.exe.unwrap_or_default(),
             steam: games.steam.unwrap_or_default(),
@@ -230,9 +231,6 @@ impl RawPack {
             bail!(
                 "a pack's name (its file's name) should be lower-case letters, digits, '-' and '_', not {name:?}"
             );
-        }
-        if games.is_empty() {
-            bail!("`games` needs an `exe`, `steam` or `id` to say which games get the pack");
         }
         if check.trim().is_empty() {
             bail!("`check` is empty");
@@ -285,20 +283,20 @@ impl RawPack {
     }
 }
 
-/// The packs lzshade has, and the pack files it couldn't read.
+/// Packs, and those that couldn't be used.
 #[derive(Debug, Clone, Default)]
 pub struct Loaded {
     pub packs: Vec<Pack>,
-    /// One message per unreadable file, naming it.
-    pub broken: Vec<String>,
+    /// Packs that couldn't be used, by name, with why: a file that can't be
+    /// read, or (for a game) a name no pack has.
+    pub broken: BTreeMap<String, String>,
 }
 
 /// Every pack: the built-in ones, with the user's files added and
 /// replacing built-in ones of the same name. A user's file that can't be
-/// read only goes into [`Loaded::broken`]: lzshade can't tell which games it
-/// was for, so it doesn't stop any of them. If it has a built-in pack's
-/// name, that pack is left out too, rather than quietly standing in for the
-/// user's version.
+/// read only goes into [`Loaded::broken`], so it only affects the games that
+/// list it. If it has a built-in pack's name, that pack is left out too,
+/// rather than quietly standing in for the user's version.
 pub fn all() -> Result<Loaded> {
     load(&paths::packs_dir()?)
 }
@@ -306,8 +304,7 @@ pub fn all() -> Result<Loaded> {
 /// [`all`], with the user's pack files in `dir`.
 fn load(dir: &Path) -> Result<Loaded> {
     let mut packs = bundled();
-    let mut broken = Vec::new();
-    let mut broken_names = Vec::new();
+    let mut broken = BTreeMap::new();
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries.flatten().collect::<Vec<_>>(),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -331,12 +328,11 @@ fn load(dir: &Path) -> Result<Loaded> {
         match parsed {
             Ok(pack) => packs.push(pack),
             Err(err) => {
-                broken.push(format!("{err:#}"));
-                broken_names.push(name.to_owned());
+                broken.insert(name.to_owned(), format!("{err:#}"));
             }
         }
     }
-    packs.retain(|pack| !broken_names.contains(&pack.name));
+    packs.retain(|pack| !broken.contains_key(&pack.name));
     Ok(Loaded {
         packs: by_name(packs),
         broken,
@@ -362,20 +358,57 @@ fn by_name(packs: Vec<Pack>) -> Vec<Pack> {
     named.into_values().collect()
 }
 
-/// The packs `game` gets: every pack matching it, less the ones its file
-/// skips.
+/// The packs `game` gets: the ones its file lists, in its order. A listed
+/// pack that can't be used goes into [`Loaded::broken`] instead.
 pub fn for_game(game: &GameConfig) -> Result<Loaded> {
-    let loaded = all()?;
-    Ok(Loaded {
-        packs: matching(loaded.packs, game),
-        broken: loaded.broken,
-    })
+    Ok(listed(all()?, &game.packs))
 }
 
-fn matching(packs: Vec<Pack>, game: &GameConfig) -> Vec<Pack> {
+fn listed(all: Loaded, names: &[String]) -> Loaded {
+    let mut packs = Vec::new();
+    let mut broken = BTreeMap::new();
+    for name in names {
+        if let Some(pack) = all.packs.iter().find(|pack| pack.name == *name) {
+            packs.push(pack.clone());
+        } else if let Some(err) = all.broken.get(name) {
+            broken.insert(name.clone(), err.clone());
+        } else {
+            let known: Vec<&str> = all.packs.iter().map(|pack| pack.name.as_str()).collect();
+            broken.insert(
+                name.clone(),
+                format!(
+                    "there's no pack called {name} (lzshade has {})",
+                    known.join(", ")
+                ),
+            );
+        }
+    }
+    Loaded { packs, broken }
+}
+
+/// The packs that suit `game`, by name: the ones `lzshade game add` lists
+/// in a new game's file.
+pub fn suggested(game: &GameConfig) -> Result<Vec<String>> {
+    Ok(suggested_from(
+        &all()?.packs,
+        &game.id,
+        game.exe_name(),
+        game.locate.steam,
+    ))
+}
+
+/// [`suggested`] among `packs`, for a game known by its id, exe name and
+/// Steam app id.
+pub(crate) fn suggested_from(
+    packs: &[Pack],
+    id: &str,
+    exe_name: &str,
+    steam: Option<u32>,
+) -> Vec<String> {
     packs
-        .into_iter()
-        .filter(|pack| pack.games.matches(game) && !game.skip_packs.contains(&pack.name))
+        .iter()
+        .filter(|pack| pack.games.matches_parts(id, exe_name, steam))
+        .map(|pack| pack.name.clone())
         .collect()
 }
 
@@ -620,26 +653,52 @@ mod tests {
     }
 
     #[test]
-    fn gposingway_finds_ffxiv_however_it_was_added() {
+    fn gposingway_is_suggested_for_ffxiv_however_it_was_added() {
         let from_template = game(crate::games::template("ffxiv").unwrap());
         let from_steam = game("name: FF\nexe: game/FFXIV_DX11.exe\nlocate: {steam: 39210}\n");
         let by_app_only = game("name: FF\nexe: game/other.exe\nlocate: {steam: 39210}\n");
         let by_hand =
             game("name: FF\nexe: game/ffxiv_dx11.exe\nlocate: {install_dir: /g, prefix: /p}\n");
+        let suggested = |config: &GameConfig| {
+            suggested_from(
+                &bundled(),
+                &config.id,
+                config.exe_name(),
+                config.locate.steam,
+            )
+        };
         for config in [&from_template, &from_steam, &by_app_only, &by_hand] {
-            let names: Vec<String> = matching(bundled(), config)
-                .into_iter()
-                .map(|p| p.name)
-                .collect();
-            assert_eq!(names, ["gposingway"], "{}", config.name);
+            assert_eq!(suggested(config), ["gposingway"], "{}", config.name);
         }
         let relink = game("name: Relink\nexe: relink.exe\nlocate: {steam: 881020}\n");
-        assert!(matching(bundled(), &relink).is_empty());
+        assert!(suggested(&relink).is_empty());
+    }
 
-        let skipping = game(
-            "name: FF\nexe: game/ffxiv_dx11.exe\nlocate: {steam: 39210}\nskip_packs: [gposingway]\n",
+    #[test]
+    fn a_game_gets_the_packs_it_lists() {
+        let mut available = Loaded {
+            packs: bundled(),
+            ..Loaded::default()
+        };
+        available
+            .broken
+            .insert("broken".into(), "reading broken.yaml: bad".into());
+
+        // Listing is what counts: a game it doesn't suit still gets it.
+        let listed_packs = listed(
+            available.clone(),
+            &["gposingway".into(), "broken".into(), "missing".into()],
         );
-        assert!(matching(bundled(), &skipping).is_empty());
+        let names: Vec<&str> = listed_packs.packs.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["gposingway"]);
+        assert_eq!(listed_packs.broken["broken"], "reading broken.yaml: bad");
+        assert!(
+            listed_packs.broken["missing"].contains("no pack called missing"),
+            "{:?}",
+            listed_packs.broken
+        );
+        // And a game that suits it doesn't, unless it lists it.
+        assert!(listed(available, &[]).packs.is_empty());
     }
 
     #[test]
@@ -764,15 +823,13 @@ windows:
         assert_eq!(gposingway, &mine);
         assert_eq!(gposingway.shell, ["bash", "-c"]);
 
-        // Now only the game with that id gets it, not FFXIV by its exe.
+        // Now it's suggested for the game with that id, not FFXIV by its exe.
         let named_game = game("name: G\nexe: g.exe\nlocate: {steam: 1}\n");
-        assert_eq!(matching(packs.clone(), &named_game).len(), 1);
-        let ffxiv = game("name: FF\nexe: game/ffxiv_dx11.exe\nlocate: {steam: 2}\n");
-        let ffxiv = GameConfig {
-            id: "ffxiv".into(),
-            ..ffxiv
-        };
-        assert!(matching(packs, &ffxiv).is_empty());
+        assert_eq!(
+            suggested_from(&packs, &named_game.id, "g.exe", Some(1)),
+            ["gposingway"]
+        );
+        assert!(suggested_from(&packs, "ffxiv", "ffxiv_dx11.exe", Some(2)).is_empty());
     }
 
     #[test]
@@ -859,9 +916,9 @@ windows:
         assert_eq!(names, ["other"]);
         assert_eq!(loaded.broken.len(), 1);
         assert!(
-            loaded.broken[0].contains("gposingway.yaml"),
-            "{}",
-            loaded.broken[0]
+            loaded.broken["gposingway"].contains("gposingway.yaml"),
+            "{:?}",
+            loaded.broken
         );
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -870,14 +927,15 @@ windows:
     fn refuses_bad_pack_files() {
         let ok = "games: {exe: [g.exe]}\ncheck: x\nfolders: [a]\n";
         assert!(Pack::parse("p", Origin::Bundled, ok).is_ok());
+        // `games` only suggests the pack, so a pack can do without it.
+        assert!(Pack::parse("p", Origin::Bundled, "check: x\nfolders: [a]\n").is_ok());
         for (name, text, why) in [
             ("My Pack", ok, "lower-case"),
             (
                 "p",
-                "games: {}\ncheck: x\nfolders: [a]\n",
-                "`exe`, `steam` or `id`",
+                "games: {exe: [g.exe]}\nfolders: [a]\n",
+                "`check` is missing",
             ),
-            ("p", "check: x\nfolders: [a]\n", "games"),
             (
                 "p",
                 "games: {exe: [g.exe]}\ncheck: ''\nfolders: [a]\n",

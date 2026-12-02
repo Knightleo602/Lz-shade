@@ -51,8 +51,8 @@ pub struct GameConfig {
     pub locate: Locate,
     /// Whether to put the native d3dcompiler_47.dll into the Wine prefix.
     pub d3dcompiler: bool,
-    /// Packs this game shouldn't get, by name, even where they match it.
-    pub skip_packs: Vec<String>,
+    /// The shader packs this game gets, by name, in the file's order.
+    pub packs: Vec<String>,
     /// Extra shader repositories, in the file's order.
     pub repos: Vec<Repo>,
     /// ReShade.ini settings to fill in when they're missing.
@@ -167,6 +167,9 @@ struct RawConfig {
     exe: Option<PathBuf>,
     locate: Option<Locate>,
     d3dcompiler: Option<bool>,
+    packs: Option<Vec<String>>,
+    /// From when packs picked their own games; replaced by `packs`. Only
+    /// read to move a file over (see [`upgrade_file`]).
     skip_packs: Option<Vec<String>>,
     repos: Option<Vec<RepoEntry>>,
     reshade_ini: Option<BTreeMap<String, BTreeMap<String, Scalar>>>,
@@ -235,6 +238,15 @@ impl Scalar {
 }
 
 impl RawConfig {
+    /// Whether the file lists its packs anywhere, at the top or in a
+    /// system's block.
+    fn lists_packs(&self) -> bool {
+        self.packs.is_some()
+            || [&self.linux, &self.windows]
+                .iter()
+                .any(|block| block.as_ref().is_some_and(|block| block.packs.is_some()))
+    }
+
     /// The settings for `os`: its block, if the file has one, laid over the
     /// rest. Also says whether that block set `repos`.
     fn for_os(mut self, os: Os) -> Result<(RawConfig, bool)> {
@@ -270,6 +282,7 @@ impl RawConfig {
             exe: over.exe.or(self.exe),
             locate: overlay(self.locate, over.locate, Locate::overlaid),
             d3dcompiler: over.d3dcompiler.or(self.d3dcompiler),
+            packs: over.packs.or(self.packs),
             skip_packs: over.skip_packs.or(self.skip_packs),
             repos: over.repos.or(self.repos),
             reshade_ini: overlay(self.reshade_ini, over.reshade_ini, |mut base, over| {
@@ -311,6 +324,21 @@ impl RawConfig {
             );
         }
         let locate = locate.checked(os)?;
+        if self.skip_packs.is_some() {
+            bail!(
+                "`skip_packs` is gone: a game's file lists the packs it gets in `packs:`, \
+                 so drop `skip_packs` and leave those packs out of `packs:`"
+            );
+        }
+        let packs = self.packs.unwrap_or_default();
+        for (index, pack) in packs.iter().enumerate() {
+            if !is_valid_id(pack) {
+                bail!("{pack:?} in `packs` isn't a pack name");
+            }
+            if packs[..index].contains(pack) {
+                bail!("`packs` lists {pack} twice");
+            }
+        }
         if self.shell.as_ref().is_some_and(|shell| {
             shell
                 .first()
@@ -356,7 +384,7 @@ impl RawConfig {
             exe,
             locate,
             d3dcompiler: self.d3dcompiler.unwrap_or(true),
-            skip_packs: self.skip_packs.unwrap_or_default(),
+            packs,
             repos,
             reshade_ini,
             hooks: self.hooks.unwrap_or_default(),
@@ -459,7 +487,7 @@ impl Games {
             }
             let loaded = fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))
-                .and_then(|text| upgrade_file(&path, text))
+                .and_then(|text| upgrade_file(id, &path, text))
                 .and_then(|text| GameConfig::parse(id, &path, &text));
             match loaded {
                 Ok(config) => {
@@ -564,61 +592,108 @@ pub fn set_repos(config: &GameConfig, repos: &[Repo]) -> Result<()> {
     fsutil::write_atomic(&config.file, updated.as_bytes())
 }
 
-/// A game file from before packs had their own files said `gposingway:
-/// true` (or `false`). The built-in gposingway pack now finds FFXIV by
-/// itself, so `true` just goes, and `false` becomes `skip_packs:
-/// [gposingway]`. Saves the file if it changed.
-fn upgrade_file(path: &Path, text: String) -> Result<String> {
-    let Some(line) = text.lines().find(|line| line.starts_with("gposingway:")) else {
-        return Ok(text);
-    };
-    let on = matches!(
-        line["gposingway:".len()..]
-            .split('#')
-            .next()
-            .unwrap_or_default()
-            .trim(),
-        "true" | "yes" | "on"
-    );
-    let block = if on { "" } else { "skip_packs: [gposingway]\n" };
-    let mut upgraded = replace_top_level(&text, "gposingway", block);
-    if on {
-        upgraded = drop_comment_about(&text, &upgraded, "gposingway:", "gposingway");
+/// Brings a game file from an older lzshade up to date, saving it if that
+/// changed anything:
+///
+/// - `gposingway: true`, from before packs had files of their own, becomes
+///   `packs: [gposingway]`, and `false` becomes `packs: []`.
+/// - A file without a `packs:` list, from when packs picked their own
+///   games, gets one naming the packs it was getting: each pack that suits
+///   the game, less any in its `skip_packs`, which goes.
+fn upgrade_file(id: &str, path: &Path, text: String) -> Result<String> {
+    let mut upgraded = text.clone();
+    if let Some(line) = upgraded
+        .lines()
+        .find(|line| line.starts_with("gposingway:"))
+    {
+        let on = matches!(
+            line["gposingway:".len()..]
+                .split('#')
+                .next()
+                .unwrap_or_default()
+                .trim(),
+            "true" | "yes" | "on"
+        );
+        let block = if on {
+            "packs: [gposingway]\n"
+        } else {
+            "packs: []\n"
+        };
+        upgraded = replace_top_level(&upgraded, "gposingway", block);
     }
-    fsutil::write_atomic(path, upgraded.as_bytes())?;
+    if let Some(listed) = list_packs(id, &upgraded, || {
+        crate::packs::all().ok().map(|loaded| loaded.packs)
+    }) {
+        upgraded = listed;
+    }
+    if upgraded != text {
+        fsutil::write_atomic(path, upgraded.as_bytes())?;
+    }
     Ok(upgraded)
 }
 
-/// `upgraded` without the comment lines that sat right above `key` in
-/// `original`, when they mention `word`: the key's own comment, which
-/// would otherwise be left describing nothing.
-fn drop_comment_about(original: &str, upgraded: &str, key: &str, word: &str) -> String {
-    let lines: Vec<&str> = original.lines().collect();
-    let Some(at) = lines.iter().position(|line| line.starts_with(key)) else {
-        return upgraded.to_owned();
+/// `text` with a `packs:` list naming the packs the game was getting, if it
+/// has no list yet, choosing among the packs `available` returns (only
+/// asked for when needed). `None` when it has a list, or it can't be read
+/// well enough to tell (the error then comes from reading it properly).
+fn list_packs(
+    id: &str,
+    text: &str,
+    available: impl FnOnce() -> Option<Vec<crate::packs::Pack>>,
+) -> Option<String> {
+    let raw: RawConfig = serde_saphyr::from_str(text).ok()?;
+    if raw.lists_packs() {
+        return None;
+    }
+    let (raw, _) = raw.for_os(Os::CURRENT).ok()?;
+    let exe = raw.exe.as_deref()?.file_name()?.to_str()?.to_owned();
+    let steam = raw.locate.as_ref().and_then(|locate| locate.steam);
+    let skipped = raw.skip_packs.unwrap_or_default();
+    let available = available()?;
+    let names: Vec<String> = crate::packs::suggested_from(&available, id, &exe, steam)
+        .into_iter()
+        .filter(|name| !skipped.contains(name))
+        .collect();
+    Some(with_packs_list(text, &names))
+}
+
+/// `names` as a YAML list on one line.
+fn yaml_list(names: &[String]) -> String {
+    let items: Vec<String> = names.iter().map(|name| yaml_str(name)).collect();
+    format!("[{}]", items.join(", "))
+}
+
+/// The `packs:` line lzshade writes, with its comment.
+fn packs_block(names: &[String]) -> String {
+    format!(
+        "# Shader packs this game gets, by name.\npacks: {}\n",
+        yaml_list(names)
+    )
+}
+
+/// `text` with a top-level `packs:` list: in place of `skip_packs` if the
+/// file has it, otherwise just before its `repos:` (or first system block)
+/// and the comments above that, otherwise at the end.
+fn with_packs_list(text: &str, names: &[String]) -> String {
+    let block = packs_block(names);
+    let lines: Vec<&str> = text.lines().collect();
+    if block_range(&lines, "skip_packs").is_some() {
+        return replace_top_level(text, "skip_packs", &block);
+    }
+    let Some(mut at) = ["repos", "linux", "windows"]
+        .iter()
+        .filter_map(|key| block_range(&lines, key).map(|(start, _)| start))
+        .min()
+    else {
+        return replace_top_level(text, "packs", &block);
     };
-    let mut start = at;
-    while start > 0 && lines[start - 1].starts_with('#') {
-        start -= 1;
+    while at > 0 && lines[at - 1].starts_with('#') {
+        at -= 1;
     }
-    let comment = &lines[start..at];
-    if comment.is_empty() || !comment.iter().any(|line| line.contains(word)) {
-        return upgraded.to_owned();
-    }
-    // Everything before the comment is unchanged in `upgraded`, and the
-    // comment comes right after it.
-    let kept: Vec<&str> = upgraded.lines().collect();
-    let mut out: Vec<&str> = kept[..start].to_vec();
-    out.extend(&kept[start + comment.len()..]);
-    // A blank line left on both sides of the gap only needs to stay once.
-    if start > 0
-        && out
-            .get(start - 1)
-            .is_some_and(|line| line.trim().is_empty())
-        && out.get(start).is_some_and(|line| line.trim().is_empty())
-    {
-        out.remove(start);
-    }
+    let mut out: Vec<&str> = lines[..at].to_vec();
+    out.extend(block.lines());
+    out.push("");
+    out.extend(&lines[at..]);
     let mut out = out.join("\n");
     out.push('\n');
     out
@@ -727,8 +802,6 @@ const MORE_SETTINGS: &str = "\
 # More that can go in a game's file (see lzshade's README):
 #
 # d3dcompiler: false    # leave the prefix's d3dcompiler_47.dll alone (Linux)
-# skip_packs: [name]    # shader packs this game shouldn't get, though
-#                       # they match it (packs pick their own games)
 #
 # reshade_ini:          # ReShade.ini settings, filled in when missing
 #   GENERAL:
@@ -758,8 +831,8 @@ const STEAM_LOCATE_NOTE: &str = if platform::GAMES_RUN_IN_WINE {
     "# Steam finds the game's folder.\n"
 };
 
-/// The file for a game added from Steam.
-pub fn steam_file(name: &str, app_id: u32, exe: &Path, repos: &[Repo]) -> String {
+/// The file for a game added from Steam, getting `packs` and `repos`.
+pub fn steam_file(name: &str, app_id: u32, exe: &Path, packs: &[String], repos: &[Repo]) -> String {
     let exe = exe.to_string_lossy().replace('\\', "/");
     let mut text = format!(
         "# lzshade's settings for {name}.\n\
@@ -780,6 +853,8 @@ pub fn steam_file(name: &str, app_id: u32, exe: &Path, repos: &[Repo]) -> String
         yaml_str(name),
         yaml_str(&exe),
     );
+    text.push_str(&packs_block(packs));
+    text.push('\n');
     text.push_str("# Shader repositories from GitHub; `lzshade repo add` adds to this.\n");
     text.push_str(&repos_yaml(repos));
     text.push('\n');
@@ -846,7 +921,18 @@ fn migrate(dir: &Path) -> Result<()> {
                     replace_top_level(ffxiv(), "repos", &repos_yaml(&game.repos))
                 }
                 OldLauncher::Steam { app_id } => {
-                    steam_file(&game.name, app_id, &game.exe, &game.repos)
+                    // Back then, every pack that suited the game applied.
+                    let exe_name = game
+                        .exe
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or_default();
+                    let packs = crate::packs::all()
+                        .map(|loaded| {
+                            crate::packs::suggested_from(&loaded.packs, &id, exe_name, Some(app_id))
+                        })
+                        .unwrap_or_default();
+                    steam_file(&game.name, app_id, &game.exe, &packs, &game.repos)
                 }
             };
             files.push((id, text));
@@ -1246,7 +1332,7 @@ windows:
             ffxiv.game_dir_in(Path::new("/games/FFXIV")),
             Path::new("/games/FFXIV/game")
         );
-        assert!(ffxiv.skip_packs.is_empty());
+        assert_eq!(ffxiv.packs, ["gposingway"]);
         assert!(ffxiv.d3dcompiler);
         assert!(ffxiv.locate.script.is_some());
         assert!(ffxiv.repos.is_empty());
@@ -1295,7 +1381,7 @@ hooks:
             Some(home.join("Games/some-game").as_path())
         );
         assert!(!config.d3dcompiler);
-        assert!(config.skip_packs.is_empty());
+        assert!(config.packs.is_empty());
         assert_eq!(config.repos[0].name, "reshade-shaders");
         assert_eq!(config.repos[1].name, "sfx");
         assert_eq!(config.repos[1].branch.as_deref(), Some("master"));
@@ -1359,15 +1445,22 @@ hooks:
     }
 
     #[test]
-    fn game_files_no_longer_list_packs() {
-        let err = format!(
-            "{:#}",
-            parse("name: G\nexe: g.exe\nlocate: {steam: 1}\npacks: []\n").unwrap_err()
-        );
-        assert!(err.contains("unknown field `packs`"), "{err}");
-        let config =
-            parse("name: G\nexe: g.exe\nlocate: {steam: 1}\nskip_packs: [gposingway]\n").unwrap();
-        assert_eq!(config.skip_packs, ["gposingway"]);
+    fn game_files_list_their_packs() {
+        let base = "name: G\nexe: g.exe\nlocate: {steam: 1}\n";
+        let config = parse(&format!("{base}packs: [gposingway, extra]\n")).unwrap();
+        assert_eq!(config.packs, ["gposingway", "extra"]);
+        for (extra, why) in [
+            ("skip_packs: [gposingway]\n", "`skip_packs` is gone"),
+            ("packs: [a, a]\n", "twice"),
+            ("packs: ['My Pack']\n", "isn't a pack name"),
+        ] {
+            let err = format!("{:#}", parse(&format!("{base}{extra}")).unwrap_err());
+            assert!(err.contains(why), "{extra:?} gave {err}");
+        }
+        // A system's block can give that system its own list.
+        let text = format!("{base}packs: [a]\nwindows:\n  packs: [b]\n");
+        assert_eq!(parse_on(Os::Linux, &text).unwrap().packs, ["a"]);
+        assert_eq!(parse_on(Os::Windows, &text).unwrap().packs, ["b"]);
     }
 
     #[test]
@@ -1378,20 +1471,76 @@ hooks:
         let old = "name: FFXIV\nexe: game/ffxiv_dx11.exe\nlocate: {steam: 39210}\n\n\
                    # gposingway's shaders and presets, made for FFXIV's GPose.\n\
                    gposingway: true\n\n# Shader repos.\nrepos: []\n";
-        let upgraded = upgrade_file(&path, old.to_owned()).unwrap();
+        let upgraded = upgrade_file("ffxiv", &path, old.to_owned()).unwrap();
         assert_eq!(
             upgraded,
-            "name: FFXIV\nexe: game/ffxiv_dx11.exe\nlocate: {steam: 39210}\n\n# Shader repos.\nrepos: []\n"
+            "name: FFXIV\nexe: game/ffxiv_dx11.exe\nlocate: {steam: 39210}\n\n\
+             # gposingway's shaders and presets, made for FFXIV's GPose.\n\
+             packs: [gposingway]\n\n# Shader repos.\nrepos: []\n"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), upgraded);
-        assert!(parse(&upgraded).unwrap().skip_packs.is_empty());
+        assert_eq!(parse(&upgraded).unwrap().packs, ["gposingway"]);
 
-        let off = upgrade_file(&path, old.replace("true", "false")).unwrap();
-        assert_eq!(parse(&off).unwrap().skip_packs, ["gposingway"]);
-        assert!(off.contains("# gposingway's shaders"), "{off}");
+        let off = upgrade_file("ffxiv", &path, old.replace("true", "false")).unwrap();
+        assert!(parse(&off).unwrap().packs.is_empty());
+        assert!(off.contains("packs: []"), "{off}");
         let unchanged = "name: G\n".to_owned();
-        assert_eq!(upgrade_file(&path, unchanged.clone()).unwrap(), unchanged);
+        assert_eq!(
+            upgrade_file("g", &path, unchanged.clone()).unwrap(),
+            unchanged
+        );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lists_the_packs_a_game_was_getting() {
+        let pack = |name: &str, games: &str| {
+            crate::packs::Pack::parse(
+                name,
+                crate::packs::Origin::Bundled,
+                &format!("games: {games}\ncheck: x\nfolders: [f]\n"),
+            )
+            .unwrap()
+        };
+        let available = || {
+            Some(vec![
+                pack("by-exe", "{exe: [G.EXE]}"),
+                pack("by-steam", "{steam: [7]}"),
+                pack("by-id", "{id: [mine]}"),
+                pack("skipped", "{exe: [g.exe]}"),
+                pack("elsewhere", "{exe: [other.exe]}"),
+            ])
+        };
+
+        // From when packs picked their own games: it gets what matched,
+        // less what it skipped, in place of `skip_packs`.
+        let old = "name: G\nexe: bin/g.exe\nlocate: {steam: 7}\nskip_packs: [skipped]\n\n\
+                   # Shader repos.\nrepos: []\n";
+        let listed = list_packs("mine", old, available).unwrap();
+        assert_eq!(
+            listed,
+            "name: G\nexe: bin/g.exe\nlocate: {steam: 7}\n\
+             # Shader packs this game gets, by name.\n\
+             packs: [by-exe, by-steam, by-id]\n\n\
+             # Shader repos.\nrepos: []\n"
+        );
+        assert_eq!(
+            parse_on(Os::CURRENT, &listed).unwrap().packs,
+            ["by-exe", "by-steam", "by-id"]
+        );
+
+        // Without `skip_packs`, the list goes above `repos:` and its comment.
+        let old = "name: G\nexe: g.exe\nlocate: {steam: 1}\n\n# Shader repos.\nrepos: []\n";
+        let listed = list_packs("other", old, available).unwrap();
+        assert!(
+            listed.contains("packs: [by-exe, skipped]\n\n# Shader repos.\nrepos: []\n"),
+            "{listed}"
+        );
+
+        // A file that lists its packs anywhere is left alone, and the packs
+        // aren't even looked up.
+        let has_list = "name: G\nexe: g.exe\nlocate: {steam: 1}\nlinux:\n  packs: []\n";
+        assert_eq!(list_packs("g", has_list, || panic!("looked up")), None);
     }
 
     #[test]
@@ -1400,11 +1549,13 @@ hooks:
             "Granblue Fantasy: Relink",
             881020,
             Path::new("granblue_fantasy_relink.exe"),
+            &["some-pack".to_owned()],
             &standard_repos(),
         );
         let config = parse(&text).unwrap();
         assert_eq!(config.name, "Granblue Fantasy: Relink");
         assert_eq!(config.locate.steam, Some(881020));
+        assert_eq!(config.packs, ["some-pack"]);
         assert_eq!(config.repos, standard_repos());
         assert!(text.contains("# hooks:"));
     }
