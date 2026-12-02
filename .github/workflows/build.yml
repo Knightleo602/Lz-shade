@@ -40,17 +40,20 @@ jobs:
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       # Test stand-ins (the mocked downloads, the fake ReShade) must never
-      # reach a release. Their markers are only in test code.
+      # reach a release. Their markers are only in test code; the add-on's
+      # strings are UTF-16, so both encodings are checked.
       - name: Check no test code is bundled
         env:
           BINARY: target/${{ matrix.target }}/release/${{ matrix.binary }}
         run: |
-          for marker in LZSHADE_TEST_ fake_reshade gposingway-test.zip; do
-            if grep -a -q -F -- "$marker" "$BINARY"; then
-              echo "::error::$BINARY contains test code ($marker)"
-              exit 1
-            fi
-          done
+          python3 - "$BINARY" <<'EOF'
+          import sys
+          data = open(sys.argv[1], "rb").read()
+          for marker in ("LZSHADE_TEST_", "fake_reshade", "gposingway-test.zip"):
+              for encoding in ("utf-8", "utf-16-le"):
+                  if marker.encode(encoding) in data:
+                      sys.exit(f"::error::{sys.argv[1]} contains test code ({marker})")
+          EOF
 
       # Both add-ons, so 64 and 32-bit games update as they start. Each
       # carries its file name in its version resource, in UTF-16.

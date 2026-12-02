@@ -73,7 +73,7 @@ fn main() {
 fn build(addon: &Addon, source: &Path, out_dir: &Path) {
     let cxx = env::var(addon.compiler_var).unwrap_or_else(|_| addon.default_compiler.into());
     let Some(compiler) = find_program(&cxx) else {
-        wait_for_compiler(addon, out_dir);
+        wait_for_compiler(addon, &cxx, out_dir);
         return;
     };
     println!("cargo::rerun-if-changed={}", compiler.display());
@@ -124,40 +124,56 @@ fn build(addon: &Addon, source: &Path, out_dir: &Path) {
         .args(["-lws2_32", "-lgdi32", "-luser32"])
         .arg("-o")
         .arg(&out)
-        .status()
-        .unwrap_or_else(|err| panic!("running {}: {err}", compiler.display()));
-    assert!(
-        status.success(),
-        "building the ReShade add-on ({}) failed",
-        addon.file
-    );
+        .status();
+    let failure = match status {
+        Ok(status) if status.success() => None,
+        Ok(status) => Some(status.to_string()),
+        Err(err) => Some(err.to_string()),
+    };
+    if let Some(why) = failure {
+        assert!(
+            !addon.required,
+            "building the ReShade add-on ({}) with {} failed: {why}",
+            addon.file,
+            compiler.display()
+        );
+        // A 32-bit compiler without its 32-bit libraries, say: lzshade is
+        // still useful without this one.
+        println!(
+            "cargo::warning=building {} with {} failed ({why}), so lzshade is built without it",
+            addon.file,
+            compiler.display()
+        );
+        return;
+    }
     println!("cargo::rustc-cfg={}", addon.cfg);
     if version.is_some() {
         println!("cargo::rustc-cfg={}", addon.version_cfg);
     }
 }
 
-/// Has Cargo run this again once `addon`'s compiler is installed.
+/// Has Cargo run this again once `addon`'s compiler, `cxx`, is installed.
 ///
 /// Watching the compiler's own path doesn't work: packages install it with
 /// an old timestamp, which Cargo takes as unchanged. For the 64-bit add-on a
 /// path that never exists makes Cargo run this on every build, which also
-/// rebuilds lzshade each time, so the optional 32-bit one watches the
-/// folders in `PATH` instead, which change when a compiler is installed.
-/// Windows' `PATH` holds large system folders that would be slow to watch,
-/// so there setting `LZSHADE_ADDON32_CXX` is what picks one up.
-fn wait_for_compiler(addon: &Addon, out_dir: &Path) {
+/// rebuilds lzshade each time. The optional 32-bit one isn't worth that, nor
+/// watching the folders in `PATH`, which change for other reasons too
+/// (`cargo install` writes to one): a new `PATH` or compiler variable picks
+/// it up, and so does `cargo clean -p lzshade-core`.
+fn wait_for_compiler(addon: &Addon, cxx: &str, out_dir: &Path) {
     if addon.required {
         println!(
             "cargo::rerun-if-changed={}",
             out_dir.join("waiting-for-compiler").display()
         );
-    } else if !cfg!(windows) {
-        for dir in env::split_paths(&env::var_os("PATH").unwrap_or_default()) {
-            if dir.is_absolute() && dir.is_dir() {
-                println!("cargo::rerun-if-changed={}", dir.display());
-            }
-        }
+    } else {
+        println!("cargo::rerun-if-env-changed=PATH");
+        println!(
+            "cargo::warning=no {cxx} found, so lzshade is built without {}; once it's \
+             installed, `cargo clean -p lzshade-core` builds it in",
+            addon.file
+        );
     }
 }
 

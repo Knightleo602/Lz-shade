@@ -177,7 +177,7 @@ keys as the top of the file, and on that system its values win:
 | Key | How a block's value combines with the top-level one |
 |---|---|
 | `hooks`, `reshade_ini` | Merged key by key: the block replaces only the hooks or settings it names |
-| `locate` | Merged key by key, except that a way of finding the game (`steam`, `install_dir`, `script`) replaces the top-level way rather than adding a second |
+| `locate` | A block that sets a way of finding the game (`steam`, `install_dir`, `script`) replaces the whole `locate`, its `prefix` included; a block that sets only `prefix` changes just that |
 | Everything else (`name`, `exe`, `packs`, `repos`, `shell`, ...) | Replaced whole; lists are not combined |
 
 ```yaml
@@ -225,16 +225,18 @@ stands in for, as its 32 or 64-bit build:
   `syswow64` (`system32` in a 32-bit prefix), which lzshade doesn't install
   yet: `winetricks d3dcompiler_47` or, for a Proton game,
   `protontricks <app id> d3dcompiler_47` puts it there. Until then `install`
-  stops and says so, unless the file has `d3dcompiler: false`.
+  stops and says so, unless the file has `d3dcompiler: false`; updates carry
+  on without it and say so.
 - **Wine launch options.** Without an override, Wine loads its own
   `d3d9.dll` and `opengl32.dll` instead of the game folder's. lzshade doesn't
   edit the prefix's registry. `install`, `update` and `status` show the
   option to add, such as `WINEDLLOVERRIDES="opengl32=n,b" %command%` in
   Steam's launch options. None is shown when the prefix already prefers the
   native DLL (`winecfg`'s Libraries tab, for the game's exe or for all), or
-  for `d3d9.dll` under Proton, which sets DXVK's d3d9 native. Wine
-  development releases from 11.9 load a game-folder DLL that isn't
-  Microsoft's first anyway; the option does no harm there.
+  for `d3d9.dll` under Proton, which sets DXVK's d3d9 native.
+- **Another mod's DLL.** If the game folder has a DLL under ReShade's name
+  that isn't ReShade, `install` leaves it alone and stops. `install --force`
+  moves it into the backup and puts ReShade in its place.
 - **Vulkan** isn't supported. ReShade hooks Vulkan through a Vulkan layer
   registered in the Windows registry. Under Wine and Proton the game's Vulkan
   calls go to Linux's own Vulkan loader, which doesn't load Windows layers;
@@ -316,8 +318,9 @@ release and prints:
 | `url=<zip url>` | Where to download it; must be `https://` |
 | `remove=<path>` | A file in the zip to leave out, such as a retired shader (repeatable) |
 
-It runs on every check, in the game folder, with the same environment as
-hooks and the pack's own shell. A script still running after 60 seconds is
+It runs on every check, in the game folder, with the pack's own shell and
+the same game variables as hooks (`LZSHADE_GAME`, `LZSHADE_GAME_NAME`,
+`LZSHADE_GAME_DIR`, `LZSHADE_PREFIX`). A script still running after 60 seconds is
 stopped.
 
 lzshade does the rest. It downloads each version once into its cache, swaps
@@ -361,7 +364,7 @@ native `d3dcompiler_47.dll` when Wine has put its own copy back. Nothing is
 downloaded when everything is current.
 
 - `update --check` changes nothing and works while the game is running.
-  A real update waits until the game is closed.
+  A real update refuses to run while the game is running.
 - `update --download-only` fetches updates without installing them.
 - `install` and `update` wait for a background download to finish first.
 
@@ -439,8 +442,10 @@ didn't install, and screenshots.
 
 `lzshade uninstall --purge` deletes those files instead, along with every
 backup and ReShade's compiled-shader cache in the prefix. Once no other game
-has an install, it also deletes lzshade's downloads and state. It lists
-everything and asks first; `--yes` skips the question.
+has an install, it also deletes lzshade's downloads and state, keeping any
+`bin`, `cache` or `backups` folder in the data folder that holds files
+lzshade didn't make. It lists everything and asks first; `--yes` skips the
+question.
 
 ## Where files live
 
@@ -463,10 +468,10 @@ the first time, and left in place for an older lzshade copy the add-on may
 still run.
 
 Game files from before games listed their packs are given a `packs:` list
-the first time they're read, naming the packs they were getting: each pack
-that suits the game, less any in `skip_packs`, which goes. The
-`gposingway: true` of the first versions, which looked after one game only,
-becomes `packs: [gposingway]`, and `false` becomes `packs: []`.
+once, the first time they're read after upgrading, naming the packs they
+were getting: each pack that suits the game, less any in `skip_packs`, which
+goes. The `gposingway: true` of the first versions, which looked after one
+game only, becomes `packs: [gposingway]`, and `false` becomes `packs: []`.
 
 ## Windows
 
@@ -551,7 +556,8 @@ cargo build --release
 The game-start add-on is Windows C++ code, built with the mingw-w64 cross
 compilers and embedded in the binary, once for 64-bit games and once for
 32-bit ones. Without a compiler, lzshade still builds, just without that
-add-on.
+add-on. After installing the 32-bit compiler, `cargo clean -p lzshade-core`
+has the next build include its add-on.
 
 ```bash
 sudo pacman -S mingw-w64-gcc                               # Arch (both)
@@ -595,7 +601,8 @@ PowerShell's `Invoke-WebRequest`) replaced by a stand-in.
 `addon/tests/run.sh` builds a stand-in ReShade and game, installs lzshade
 into a throwaway game folder and prefix, and checks that an update goes in
 before ReShade loads shaders and that a failed update lets the game go. It
-needs Wine and mingw-w64 (`WINE=` picks the wine binary), but no network:
+needs Wine, mingw-w64 and Python 3 (`WINE=` picks the wine binary), but no
+network:
 ReShade comes from a stand-in in lzshade's cache.
 
 CI runs each check as its own job, so the run's graph shows which one failed:
