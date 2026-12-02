@@ -9,7 +9,8 @@
 //! (like `reshade-shaders`), so a pack update never removes them, and ReShade
 //! finds them through search paths lzshade adds to ReShade.ini. Compute
 //! shaders get a search path of their own, added only for games whose API
-//! runs them, so a Direct3D 9 game doesn't list effects that can't compile.
+//! runs them: under Direct3D 9, ReShade would list each one as failing to
+//! compile.
 //!
 //! Repos are downloaded on this machine straight from GitHub, as zips of a
 //! commit, so git isn't needed and nothing is re-hosted. lzshade follows each
@@ -326,12 +327,27 @@ fn layout(zip: &Path, name: &str) -> Result<Layout> {
 /// folder.
 fn layout_of(entries: &[PathBuf]) -> Option<Layout> {
     let shaders = shallowest_dir(entries, "shaders")?;
-    let compute = shallowest_dir(entries, "computeshaders")
-        .filter(|compute| compute.parent() == shaders.parent());
     Some(Layout {
-        compute,
+        compute: beside(entries, &shaders, "computeshaders"),
         textures: shallowest_dir(entries, "textures"),
         shaders,
+    })
+}
+
+/// The folder called `name` (any case) next to `dir` among the zip's
+/// entries.
+fn beside(entries: &[PathBuf], dir: &Path, name: &str) -> Option<PathBuf> {
+    let parent = dir.parent()?;
+    entries.iter().find_map(|entry| {
+        let mut components = entry.strip_prefix(parent).ok()?.components();
+        let folder = components.next()?;
+        // Like `shallowest_dir`, only a folder with something in it counts.
+        components.next()?;
+        folder
+            .as_os_str()
+            .to_str()?
+            .eq_ignore_ascii_case(name)
+            .then(|| parent.join(folder))
     })
 }
 
@@ -474,6 +490,20 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(elsewhere.compute, None);
+        // Even when that's shallower than the one beside the effects.
+        let deeper = layout_of(&paths(&[
+            "r-abc/ComputeShaders/old.fx",
+            "r-abc/src/Shaders/x.fx",
+            "r-abc/src/ComputeShaders/y.fx",
+        ]))
+        .unwrap();
+        assert_eq!(
+            deeper.compute,
+            Some(PathBuf::from("r-abc/src/ComputeShaders"))
+        );
+        // Shaders at the top of the zip.
+        let top = layout_of(&paths(&["Shaders/x.fx", "ComputeShaders/y.fx"])).unwrap();
+        assert_eq!(top.compute, Some(PathBuf::from("ComputeShaders")));
         // Compute shaders alone aren't enough to install a repo.
         assert_eq!(layout_of(&paths(&["r-abc/ComputeShaders/y.fx"])), None);
     }
@@ -526,6 +556,18 @@ mod tests {
         extract(&zip_path, &game, "gshade", &Quiet).unwrap();
         assert!(compute.is_file());
         assert!(!compute.with_file_name("Retired.fx").exists());
+
+        // A commit that drops the compute shaders takes them out.
+        let without = dir.join("without-compute.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&without).unwrap());
+        zip.start_file("GShade-def/Shaders/SMAA.fx", options)
+            .unwrap();
+        zip.finish().unwrap();
+        extract(&without, &game, "gshade", &Quiet).unwrap();
+        assert!(shaders.is_file());
+        assert!(!game.join(compute_shaders_dir("gshade")).exists());
+        assert!(!game.join(textures_dir("gshade")).exists());
+        extract(&zip_path, &game, "gshade", &Quiet).unwrap();
 
         remove_files(&game, "gshade").unwrap();
         for file in [&shaders, &compute, &texture] {
