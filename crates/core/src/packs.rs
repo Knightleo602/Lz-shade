@@ -731,6 +731,8 @@ mod tests {
             .env("HTTPS_PROXY", "http://127.0.0.1:9")
             .env("http_proxy", "http://127.0.0.1:9")
             .env("ALL_PROXY", "http://127.0.0.1:9")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
             .stdin(std::process::Stdio::null());
         let output = command.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);

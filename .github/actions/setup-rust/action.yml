@@ -45,3 +45,6 @@ runs:
     - name: Cache Cargo
       if: inputs.cache == 'true'
       uses: Swatinem/rust-cache@v2
+      with:
+        # Jobs that build for different targets keep separate caches.
+        key: ${{ inputs.targets }}
