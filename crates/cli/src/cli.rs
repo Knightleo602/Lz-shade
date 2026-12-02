@@ -48,7 +48,8 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Install or bring up to date ReShade, d3dcompiler_47 and the shaders
+    /// Install or bring up to date ReShade and the shaders (and in a Wine
+    /// prefix, d3dcompiler_47)
     Install {
         /// Reinstall ReShade and the shaders even if they're up to date
         #[arg(long)]
@@ -103,7 +104,7 @@ pub enum Command {
     ///
     /// Each install, update or uninstall that replaces something keeps a
     /// backup in the game folder's .lzshade-backup folder (the newest three):
-    /// ReShade's dxgi.dll, presets and other files you may have edited, and
+    /// ReShade's DLL, presets and other files you may have edited, and
     /// files you added to a pack's folders. Restoring one backs up what it
     /// replaces first, so restoring again puts that back.
     Backup {
@@ -143,7 +144,7 @@ pub enum GameCommand {
         steam: Option<String>,
 
         /// The game's exe, relative to its folder (default: the one that
-        /// uses Direct3D 10–12); with --game-path or --steam
+        /// uses Direct3D 9–12 or OpenGL); with --game-path or --steam
         #[arg(long, value_name = "PATH")]
         exe: Option<PathBuf>,
 
@@ -151,6 +152,17 @@ pub enum GameCommand {
         /// folder's name); with --game-path or --steam
         #[arg(long)]
         name: Option<String>,
+
+        /// The game's graphics API, written into its file (default: read
+        /// from the exe each install); with --game-path or --steam
+        #[arg(long, value_enum)]
+        api: Option<ApiArg>,
+
+        /// Whether the game is 32 or 64-bit, written into its file
+        /// (default: read from the exe each install); with --game-path or
+        /// --steam
+        #[arg(long, value_enum)]
+        bits: Option<BitsArg>,
     },
     /// Stop looking after a game and delete its file (uninstall from it first)
     Remove {
@@ -200,6 +212,25 @@ pub enum RepoCommand {
     },
     /// List the repositories and the commit installed from each
     List,
+}
+
+/// A graphics API, as game files write it.
+#[derive(Clone, Copy, ValueEnum)]
+pub enum ApiArg {
+    /// Direct3D 10, 11 or 12
+    Dxgi,
+    /// Direct3D 9
+    D3d9,
+    Opengl,
+    Vulkan,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum BitsArg {
+    #[value(name = "32")]
+    Bits32,
+    #[value(name = "64")]
+    Bits64,
 }
 
 #[derive(Clone, Copy, ValueEnum)]

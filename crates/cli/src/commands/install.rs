@@ -7,11 +7,14 @@ use lzshade_core::game::{self, GameInstall, Overrides};
 use lzshade_core::install::{
     self, Action, ApplyOptions, PackPlan, Plan, RepoPlan, ReshadeChoice, Summary,
 };
+use lzshade_core::reshade::Installed;
 use lzshade_core::{addon, d3dcompiler, ini, platform, repos, reshade};
 
 use crate::background::wait_for_downloads;
 use crate::commands::auto_update::addon_missing_note;
-use crate::output::{TermReporter, command_for, row};
+use crate::output::{
+    TermReporter, command_for, describe_renderer, renderer_notes, row, wine_override_rows,
+};
 
 pub fn run(overrides: &Overrides, force: bool, reshade_version: Option<String>) -> Result<()> {
     let install = game::detect(overrides)?;
@@ -29,29 +32,36 @@ pub fn run(overrides: &Overrides, force: bool, reshade_version: Option<String>) 
 
 /// What an update is about to do, one row per part.
 pub fn print_plan(plan: &Plan) {
+    row("graphics API", &describe_renderer(&plan.renderer));
+    for note in renderer_notes(&plan.renderer) {
+        row("note", &note);
+    }
     // d3dcompiler_47 is only lzshade's business in a Wine prefix; Windows
     // ships its own.
     if platform::GAMES_RUN_IN_WINE {
         row(
             "d3dcompiler_47",
-            match plan.d3dcompiler {
-                _ if !plan.manages_d3dcompiler => "left alone (the game's file turns this off)",
-                Action::Keep if plan.other_prefix => {
-                    "left alone: lzshade installed into another Wine prefix"
+            &match plan.d3dcompiler {
+                _ if !plan.renderer.api.needs_d3dcompiler() => {
+                    format!("not needed for {}", plan.renderer.api.describe())
                 }
-                Action::Keep => "native DLL in place",
-                Action::Repair => "replaced since the last install; will reinstall the native DLL",
-                _ => "will install the native DLL",
+                _ if !plan.manages_d3dcompiler => {
+                    "left alone (the game's file turns this off)".to_owned()
+                }
+                Action::Keep if plan.other_prefix => {
+                    "left alone: lzshade installed into another Wine prefix".to_owned()
+                }
+                Action::Keep => "native DLL in place".to_owned(),
+                Action::Repair => {
+                    "replaced since the last install; will reinstall the native DLL".to_owned()
+                }
+                _ => "will install the native DLL".to_owned(),
             },
         );
     }
 
     let version = &plan.reshade_version;
-    let reshade = describe(
-        &plan.reshade,
-        version,
-        "dxgi.dll is missing or isn't ReShade",
-    );
+    let reshade = describe_reshade(plan);
     row(
         "ReShade",
         &match (
@@ -61,12 +71,21 @@ pub fn print_plan(plan: &Plan) {
         ) {
             (_, false, _) => reshade,
             (Action::Keep, true, Some(latest)) if latest != version => format!(
-                "{version}, pinned (the latest is {latest}; `lzshade install` switches to it)"
+                "{reshade}, pinned (the latest is {latest}; `lzshade install` switches to it)"
             ),
-            (Action::Keep, true, _) => format!("{version}, pinned"),
+            (Action::Keep, true, _) => format!("{reshade}, pinned"),
             (_, true, _) => format!("{reshade} (pinned)"),
         },
     );
+    if plan.reshade == Action::Install && plan.reshade_found == Installed::Other {
+        row(
+            plan.reshade_dll,
+            "isn't ReShade; it goes into the backup to make way",
+        );
+    }
+    if let Some(entry) = &plan.wine_override {
+        wine_override_rows(entry, plan.reshade_dll, plan.steam);
+    }
     for pack in &plan.packs {
         row(&pack.pack.name, &describe_pack(pack));
         if pack.release.is_some() {
@@ -138,6 +157,36 @@ pub fn describe_repo(repo: &RepoPlan) -> String {
     describe(&action, repos::short(commit), "its folder is missing")
 }
 
+/// ReShade's row in a plan: its version, its name in the game folder, and
+/// what it takes the place of.
+fn describe_reshade(plan: &Plan) -> String {
+    let version = &plan.reshade_version;
+    let dll = plan.reshade_dll;
+    let bits = plan.renderer.bits;
+    let mut text = match (&plan.reshade, &plan.reshade_found) {
+        (Action::Keep, _) => format!("{version} as {dll}, up to date"),
+        (
+            Action::Change { from: Some(from) },
+            Installed::Reshade {
+                bits: Some(found_bits),
+                ..
+            },
+        ) if *found_bits != bits => format!(
+            "{from} ({}) → {version} ({}), as {dll}",
+            found_bits.describe(),
+            bits.describe()
+        ),
+        (Action::Repair, _) => {
+            format!("{dll} is missing or isn't ReShade; will reinstall {version}")
+        }
+        (action, _) => format!("{} as {dll}", describe(action, version, "")),
+    };
+    if let Some(old) = &plan.old_reshade_dll {
+        text.push_str(&format!(", in place of {old}"));
+    }
+    text
+}
+
 /// One part of a plan. `repair_reason` says what went missing.
 fn describe(action: &Action, version: &str, repair_reason: &str) -> String {
     match action {
@@ -162,18 +211,38 @@ fn print_summary(plan: &Plan, summary: &Summary, install: &GameInstall) {
     } else {
         ""
     };
+    row("graphics API", &describe_renderer(&plan.renderer));
+    for note in renderer_notes(&plan.renderer) {
+        row("note", &note);
+    }
+    let in_place_of = plan
+        .old_reshade_dll
+        .as_ref()
+        .map_or(String::new(), |old| format!(", in place of {old}"));
     row(
         "ReShade",
         &if plan.reshade.is_needed() {
-            format!("{} installed as dxgi.dll{pinned}", plan.reshade_version)
+            format!(
+                "{} installed as {}{in_place_of}{pinned}",
+                plan.reshade_version, plan.reshade_dll
+            )
         } else {
-            format!("{} (already up to date{pinned})", plan.reshade_version)
+            format!(
+                "{} as {} (already up to date{pinned}){in_place_of}",
+                plan.reshade_version, plan.reshade_dll
+            )
         },
     );
+    if let Some(entry) = &plan.wine_override {
+        wine_override_rows(entry, plan.reshade_dll, plan.steam);
+    }
     if install.prefix.is_some() {
         row(
             "d3dcompiler_47",
             &match &summary.d3dcompiler {
+                _ if !plan.renderer.api.needs_d3dcompiler() => {
+                    format!("not needed for {}", plan.renderer.api.describe())
+                }
                 _ if !install.d3dcompiler => {
                     "left to the game (its file turns this off)".to_owned()
                 }
@@ -230,10 +299,14 @@ fn print_summary(plan: &Plan, summary: &Summary, install: &GameInstall) {
             &format!("what it replaced is in {}", backup.display()),
         );
     }
+    let bits = plan.renderer.bits;
     row(
         "auto-update",
         &match addon::auto_update(game_dir) {
-            _ if addon::EMBEDDED.is_none() => "not available (built without the add-on)".to_owned(),
+            _ if addon::embedded(bits).is_none() => format!(
+                "not available (built without the {} add-on)",
+                bits.describe()
+            ),
             Ok(Some(true)) => format!(
                 "on: each game start checks for updates (`{}` stops it)",
                 command_for(&install.id, "auto-update off")
@@ -244,9 +317,9 @@ fn print_summary(plan: &Plan, summary: &Summary, install: &GameInstall) {
             ),
         },
     );
-    if addon::EMBEDDED.is_none() {
+    if addon::embedded(bits).is_none() {
         println!();
-        println!("{}", addon_missing_note(&install.id));
+        println!("{}", addon_missing_note(&install.id, bits));
     }
 
     println!();

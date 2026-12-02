@@ -1,8 +1,8 @@
 //! lzshade's ReShade add-on, which updates ReShade and the shaders each time
 //! the game starts.
 //!
-//! ReShade loads `lzshade.addon64` from the game folder whichever launcher
-//! started the game. The add-on reads its settings from the `[LZSHADE]`
+//! ReShade loads `lzshade.addon64` (or for a 32-bit game `lzshade.addon32`)
+//! from the game folder whichever launcher started the game. The add-on reads its settings from the `[LZSHADE]`
 //! section of ReShade.ini, starts lzshade (the Linux binary through Wine,
 //! which can run Linux programs, or `lzshade.exe` on Windows) and holds
 //! ReShade's first shader load until it finishes, so the shaders that load
@@ -18,9 +18,37 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::install::Action;
+use crate::pe::Bitness;
 use crate::{fsutil, ini, paths, platform};
 
-pub const FILE_NAME: &str = "lzshade.addon64";
+/// Both add-ons' file names. 64-bit ReShade loads `*.addon64` and 32-bit
+/// ReShade `*.addon32` (and either loads `*.addon`, which lzshade doesn't
+/// use, since each build only works in one).
+pub const FILE_NAMES: [&str; 2] = ["lzshade.addon64", "lzshade.addon32"];
+
+/// The add-on's file name for a game of `bits`.
+pub fn file_name(bits: Bitness) -> &'static str {
+    match bits {
+        Bitness::Bits64 => FILE_NAMES[0],
+        Bitness::Bits32 => FILE_NAMES[1],
+    }
+}
+
+/// The add-on for a game of `bits`, if this lzshade was built with it.
+pub fn embedded(bits: Bitness) -> Option<&'static [u8]> {
+    match bits {
+        Bitness::Bits64 => EMBEDDED,
+        Bitness::Bits32 => EMBEDDED32,
+    }
+}
+
+/// The other bitness's add-on, left from before the game's bitness changed.
+fn other_file_name(bits: Bitness) -> &'static str {
+    match bits {
+        Bitness::Bits64 => file_name(Bitness::Bits32),
+        Bitness::Bits32 => file_name(Bitness::Bits64),
+    }
+}
 /// The oldest ReShade that loads the add-on: it's built against ReShade
 /// 6.8's add-on API (version 20), and older ReShades refuse newer add-ons.
 pub const MIN_RESHADE: &str = "6.8.0";
@@ -54,13 +82,14 @@ pub fn helper_path() -> Result<PathBuf> {
     Ok(paths::bin_dir()?.join(platform::BINARY_NAME))
 }
 
-/// What the add-on, its copy of lzshade and its settings in a game folder
-/// need. Always `Keep` when this lzshade was built without the add-on.
-pub fn action(game_dir: &Path) -> Result<Action> {
-    let Some(addon) = EMBEDDED else {
+/// What the add-on for a game of `bits`, its copy of lzshade and its
+/// settings in a game folder need. Always `Keep` when this lzshade was built
+/// without that add-on.
+pub fn action(game_dir: &Path, bits: Bitness) -> Result<Action> {
+    let Some(addon) = embedded(bits) else {
         return Ok(Action::Keep);
     };
-    let path = game_dir.join(FILE_NAME);
+    let path = game_dir.join(file_name(bits));
     let installed = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Action::Install),
@@ -69,6 +98,7 @@ pub fn action(game_dir: &Path) -> Result<Action> {
     let helper = helper_path()?;
     let ini = read_ini(game_dir)?;
     let current = installed == addon
+        && !game_dir.join(other_file_name(bits)).exists()
         && helper_is_current(&helper)?
         && ini::get(&ini, SECTION, COMMAND_KEY) == helper.to_str()
         && ini::get(&ini, SECTION, AUTO_UPDATE_KEY).is_some();
@@ -79,16 +109,22 @@ pub fn action(game_dir: &Path) -> Result<Action> {
     })
 }
 
-/// Puts the add-on into the game folder, refreshes the copy of lzshade it
-/// runs and points ReShade.ini at that copy. Turns auto-update on unless
-/// it was turned off before.
-pub fn install(game_dir: &Path) -> Result<()> {
-    let Some(addon) = EMBEDDED else {
+/// Puts the add-on for a game of `bits` into the game folder, refreshes the
+/// copy of lzshade it runs and points ReShade.ini at that copy. Turns
+/// auto-update on unless it was turned off before. The other bitness's
+/// add-on, from before the game's bitness changed, is deleted: it's
+/// lzshade's own, and ReShade wouldn't load it.
+pub fn install(game_dir: &Path, bits: Bitness) -> Result<()> {
+    let Some(addon) = embedded(bits) else {
         return Ok(());
     };
-    let path = game_dir.join(FILE_NAME);
+    let path = game_dir.join(file_name(bits));
     if fs::read(&path).ok().as_deref() != Some(addon) {
         fsutil::write_atomic(&path, addon)?;
+    }
+    let other = game_dir.join(other_file_name(bits));
+    if other.exists() {
+        fs::remove_file(&other).with_context(|| format!("removing {}", other.display()))?;
     }
 
     let helper = helper_path()?;
@@ -108,9 +144,10 @@ pub fn install(game_dir: &Path) -> Result<()> {
 }
 
 /// Whether updates at game start would need the add-on to load: lzshade
-/// was built with it, and they aren't turned off (they're on by default).
-pub fn updates_at_game_start(game_dir: &Path) -> bool {
-    EMBEDDED.is_some() && auto_update(game_dir).ok().flatten() != Some(false)
+/// was built with the one for `bits`, and they aren't turned off (they're
+/// on by default).
+pub fn updates_at_game_start(game_dir: &Path, bits: Bitness) -> bool {
+    embedded(bits).is_some() && auto_update(game_dir).ok().flatten() != Some(false)
 }
 
 /// Whether updates run as the game starts, or `None` without the setting.
@@ -129,9 +166,9 @@ pub fn set_auto_update(game_dir: &Path, on: bool) -> Result<()> {
     )
 }
 
-/// Whether the add-on is in the game folder.
-pub fn is_installed(game_dir: &Path) -> bool {
-    game_dir.join(FILE_NAME).is_file()
+/// Whether the add-on for a game of `bits` is in the game folder.
+pub fn is_installed(game_dir: &Path, bits: Bitness) -> bool {
+    game_dir.join(file_name(bits)).is_file()
 }
 
 /// ReShade writes booleans as `1` and `0`; accept the obvious spellings.
@@ -213,6 +250,21 @@ mod tests {
     #[cfg(lzshade_addon32_version)]
     fn the_32_bit_add_on_carries_lzshades_version() {
         assert_carries_lzshades_version(EMBEDDED32.unwrap());
+    }
+
+    #[test]
+    fn names_the_add_on_for_each_bitness() {
+        assert_eq!(file_name(Bitness::Bits64), "lzshade.addon64");
+        assert_eq!(file_name(Bitness::Bits32), "lzshade.addon32");
+        assert_eq!(other_file_name(Bitness::Bits32), "lzshade.addon64");
+    }
+
+    #[test]
+    #[cfg(all(lzshade_addon, lzshade_addon32))]
+    fn embeds_each_bitness_as_its_own_build() {
+        for bits in [Bitness::Bits32, Bitness::Bits64] {
+            assert_eq!(crate::pe::bitness_of(embedded(bits).unwrap()), Some(bits));
+        }
     }
 
     #[test]

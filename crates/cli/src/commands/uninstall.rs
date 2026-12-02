@@ -63,8 +63,8 @@ fn print_summary(summary: &Summary, plan: &uninstall::Plan, install: &GameInstal
             (None, false) => format!("deleted {}", names.join(", ")),
         };
         row("game files", &game_files);
-        if plan.foreign_dxgi {
-            row("dxgi.dll", "left alone: it isn't ReShade");
+        if let Some(dll) = &plan.foreign_dll {
+            row(dll, "left alone: it isn't ReShade");
         }
         if install.prefix.is_some() {
             row(

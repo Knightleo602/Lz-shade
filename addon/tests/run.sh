@@ -75,9 +75,13 @@ WINEDLLOVERRIDES="mscoree,mshtml=" "$wine" wineboot -i >/dev/null 2>&1 || true
 
 step "Setting up a test game and pack"
 mkdir -p "$work/config/games" "$work/config/packs" "$work/data/cache"
+# TestGame.exe is an empty stand-in, so the file says what it renders with
+# rather than lzshade reading it from the exe.
 cat >"$work/config/games/testgame.yaml" <<EOF
 name: Test Game
 exe: bin/TestGame.exe
+api: dxgi
+bits: 64
 locate:
   install_dir: $game
   prefix: $WINEPREFIX

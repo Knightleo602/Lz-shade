@@ -4,14 +4,15 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use lzshade_core::game::{self, Overrides};
-use lzshade_core::games::{self, GameConfig, Games, GraphicsApi, Location};
+use lzshade_core::games::{self, ExeCandidate, GameConfig, Games, Location};
 use lzshade_core::platform::{self, Os};
+use lzshade_core::renderer::{Bitness, GraphicsApi};
 use lzshade_core::state::State;
 use lzshade_core::steam::{self, SteamGame};
 use lzshade_core::{fsutil, packs};
 
-use crate::cli::GameCommand;
-use crate::output::{command_for, row};
+use crate::cli::{ApiArg, BitsArg, GameCommand};
+use crate::output::{command_for, describe_renderer, renderer_notes, row};
 
 pub fn run(command: GameCommand, overrides: &Overrides) -> Result<()> {
     match command {
@@ -20,18 +21,51 @@ pub fn run(command: GameCommand, overrides: &Overrides) -> Result<()> {
             steam,
             exe,
             name,
-        } => add(id.as_deref(), steam.as_deref(), exe, name, overrides),
+            api,
+            bits,
+        } => add(
+            id.as_deref(),
+            steam.as_deref(),
+            exe,
+            name,
+            Settings {
+                api: api.map(graphics_api),
+                bits: bits.map(bitness),
+            },
+            overrides,
+        ),
         GameCommand::Remove { id } => remove(&id),
         GameCommand::List => list(),
     }
 }
 
+fn graphics_api(api: ApiArg) -> GraphicsApi {
+    match api {
+        ApiArg::Dxgi => GraphicsApi::Dxgi,
+        ApiArg::D3d9 => GraphicsApi::D3d9,
+        ApiArg::Opengl => GraphicsApi::OpenGl,
+        ApiArg::Vulkan => GraphicsApi::Vulkan,
+    }
+}
+
+fn bitness(bits: BitsArg) -> Bitness {
+    match bits {
+        BitsArg::Bits32 => Bitness::Bits32,
+        BitsArg::Bits64 => Bitness::Bits64,
+    }
+}
+
+/// `--api` and `--bits`, written into a new game's file when given.
+struct Settings {
+    api: Option<GraphicsApi>,
+    bits: Option<Bitness>,
+}
+
 /// A game being added at a place lzshade was told about.
 struct Found {
     location: Location,
-    /// Its exe, relative to its install folder.
-    exe: PathBuf,
-    api: GraphicsApi,
+    /// Its exe, relative to its install folder, with the API it imports.
+    exe: ExeCandidate,
     name: String,
     steam: Option<SteamGame>,
 }
@@ -43,6 +77,7 @@ fn add(
     steam: Option<&str>,
     exe: Option<PathBuf>,
     name: Option<String>,
+    settings: Settings,
     overrides: &Overrides,
 ) -> Result<()> {
     let folder = overrides.game_path.as_deref();
@@ -60,14 +95,16 @@ fn add(
             .transpose()?,
         None => None,
     };
-    if let (Some(id), Some(_), true) = (id, &template, exe.is_some() || name.is_some()) {
+    let describes_game =
+        exe.is_some() || name.is_some() || settings.api.is_some() || settings.bits.is_some();
+    if let (Some(id), Some(_), true) = (id, &template, describes_game) {
         bail!(
-            "{id}'s ready-made file names its exe and name already; change them in the file \
-             once it's added"
+            "{id}'s ready-made file describes the game already; change its exe, name, `api:` \
+             or `bits:` in the file once it's added"
         );
     }
-    if folder.is_none() && steam.is_none() && (exe.is_some() || name.is_some()) {
-        bail!("--exe and --name go with --game-path or --steam");
+    if folder.is_none() && steam.is_none() && describes_game {
+        bail!("--exe, --name, --api and --bits go with --game-path or --steam");
     }
     let template_exe = template.as_ref().map(|(_, config)| config.exe.clone());
 
@@ -87,6 +124,11 @@ fn add(
             return add_from_template(id);
         }
     };
+
+    // Nothing could be installed for it, so it isn't added.
+    if let Some(why) = settings.api.unwrap_or(found.exe.api).refusal() {
+        bail!("{why}");
+    }
 
     let id = match id {
         Some(id) => id.to_owned(),
@@ -117,7 +159,15 @@ fn add(
             // one starts on that alone: packs like gposingway bring
             // ReShade's standard effects, and the repo would load them a
             // second time.
-            let draft = games::new_file(&found.name, &found.exe, &found.location, &[], &[]);
+            let draft = games::new_file(
+                &found.name,
+                &found.exe.path,
+                &found.location,
+                &[],
+                &[],
+                None,
+                None,
+            );
             let suggested =
                 packs::suggested(&GameConfig::parse(&id, &games::file_path(&id)?, &draft)?)?;
             let repos = if suggested.is_empty() {
@@ -125,20 +175,21 @@ fn add(
             } else {
                 Vec::new()
             };
-            games::new_file(&found.name, &found.exe, &found.location, &suggested, &repos)
+            games::new_file(
+                &found.name,
+                &found.exe.path,
+                &found.location,
+                &suggested,
+                &repos,
+                settings.api,
+                settings.bits,
+            )
         }
     };
     let config = games::create(&id, &text)?;
 
     println!("Added {} as {id}.", config.name);
     describe_new(&config, found.steam.as_ref());
-    if found.api == GraphicsApi::Unknown {
-        println!();
-        println!(
-            "Its exe doesn't import Direct3D itself, so lzshade can't tell which graphics API \
-             it uses. ReShade goes in as dxgi.dll, which works for Direct3D 10, 11 and 12."
-        );
-    }
     Ok(())
 }
 
@@ -178,17 +229,14 @@ fn in_folder(
     if !folder.is_dir() {
         bail!("{} isn't a folder", folder.display());
     }
-    let (install_dir, (exe, api)) = match (exe, template_exe) {
+    let (install_dir, exe) = match (exe, template_exe) {
         (Some(exe), _) => (folder.clone(), games::check_exe(&folder, &exe)?),
         (None, Some(exe)) => {
             let dir = games::install_dir_for(&folder, &exe)?;
             let checked = games::check_exe(&dir, &exe)?;
             (dir, checked)
         }
-        (None, None) => (
-            folder.clone(),
-            (games::find_exe(&folder)?, GraphicsApi::Dxgi),
-        ),
+        (None, None) => (folder.clone(), games::find_exe(&folder)?),
     };
 
     let prefix = if platform::GAMES_RUN_IN_WINE {
@@ -239,7 +287,6 @@ fn in_folder(
             prefix,
         },
         exe,
-        api,
         name,
         steam: None,
     })
@@ -262,14 +309,13 @@ fn on_steam(
     {
         bail!("{} is already added as {}", game.name, other.id);
     }
-    let (exe, api) = match exe.or(template_exe) {
+    let exe = match exe.or(template_exe) {
         Some(exe) => games::check_exe(&game.install_dir, &exe)?,
-        None => (games::find_exe(&game.install_dir)?, GraphicsApi::Dxgi),
+        None => games::find_exe(&game.install_dir)?,
     };
     Ok(Found {
         location: Location::Steam(game.app_id),
         exe,
-        api,
         name: name.unwrap_or_else(|| game.name.clone()),
         steam: Some(game),
     })
@@ -300,6 +346,15 @@ fn describe_new(config: &GameConfig, steam_game: Option<&SteamGame>) {
         Ok(install) => {
             row("game folder", &install.game_dir.display().to_string());
             row("exe", &install.exe_name);
+            match install.renderer(&State::default()) {
+                Ok(renderer) => {
+                    row("graphics API", &describe_renderer(&renderer));
+                    for note in renderer_notes(&renderer) {
+                        row("note", &note);
+                    }
+                }
+                Err(err) => row("graphics API", &format!("couldn't tell: {err:#}")),
+            }
             if let Some(prefix) = &install.prefix {
                 row(
                     "wine prefix",
