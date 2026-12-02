@@ -4,9 +4,9 @@
 //!
 //! Each repo's `Shaders` and `Textures` folders go into the game folder as
 //! `lzshade-shaders/Shaders/<name>` and `lzshade-shaders/Textures/<name>`.
-//! That's apart from gposingway's `reshade-shaders`, so a gposingway update
-//! never removes them, and ReShade finds them through search paths lzshade
-//! adds to ReShade.ini.
+//! That's apart from packs' folders (like `reshade-shaders`), so a pack
+//! update never removes them, and ReShade finds them through search paths
+//! lzshade adds to ReShade.ini.
 //!
 //! Repos are downloaded on this machine straight from GitHub, as zips of a
 //! commit, so git isn't needed and nothing is re-hosted. lzshade follows each

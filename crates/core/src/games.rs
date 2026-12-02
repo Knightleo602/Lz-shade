@@ -4,12 +4,11 @@
 //! A game's file says how to find the game (through Steam, at fixed paths, or
 //! by running a script), which exe ReShade goes next to, and anything
 //! particular to that game: extra shader repositories, ReShade.ini settings,
-//! and hooks run around updates and as the game starts. Shader packs (like
-//! gposingway for FFXIV) have files of their own and find their games
-//! themselves; see [`crate::packs`]. Nothing about any one game is built
-//! into lzshade itself; FFXIV's file ships as a template (`games/ffxiv.yaml`)
-//! that `lzshade game add ffxiv` copies, and other games are added from Steam
-//! or written by hand.
+//! and hooks run around updates and as the game starts. It also lists the
+//! shader packs the game gets, which have files of their own; see
+//! [`crate::packs`]. Nothing about any one game is built into lzshade
+//! itself: games are added from Steam or a folder, written by hand, or
+//! copied from a ready-made file lzshade ships (`games/`), like FFXIV's.
 
 use std::collections::BTreeMap;
 use std::fs;

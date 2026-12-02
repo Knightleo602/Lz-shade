@@ -34,10 +34,9 @@ pub enum Command {
     /// find it and what it gets: shader packs and repos, ReShade.ini
     /// settings, and scripts run around updates and as the game starts.
     ///
-    /// `game add ffxiv` copies the file lzshade ships for FFXIV.
     /// `game add --game-path <folder>` or `game add --steam <app>` writes one
-    /// for any game, and with an id like `ffxiv` as well, uses that game's
-    /// file at that place.
+    /// for any game. `game add <id>` copies a ready-made file lzshade ships
+    /// (like `ffxiv`), and with a place as well, uses that file at that place.
     Game {
         #[command(subcommand)]
         command: GameCommand,
