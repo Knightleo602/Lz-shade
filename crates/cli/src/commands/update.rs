@@ -4,17 +4,24 @@ use anyhow::Result;
 use lzshade_core::game::{GameInstall, Overrides};
 use lzshade_core::install::{self, ApplyOptions};
 
+use crate::background::wait_for_downloads;
 use crate::commands::install::print_plan;
 use crate::commands::{for_each_target, targets};
 use crate::output::{TermReporter, command_for};
 
 pub fn run(overrides: &Overrides, check: bool) -> Result<()> {
-    for_each_target(targets(overrides)?, true, |install| {
-        update_one(install, check)
-    })
+    let targets = targets(overrides)?;
+    let _downloads = if check {
+        None
+    } else {
+        Some(wait_for_downloads()?)
+    };
+    for_each_target(targets, true, |install| update_one(install, check))
 }
 
-/// Updates one game, or with `check` only shows what's out of date.
+/// Updates one game, or with `check` only shows what's out of date. The
+/// caller holds the download lock (see [`wait_for_downloads`]) unless
+/// `check` is set.
 pub fn update_one(install: &GameInstall, check: bool) -> Result<()> {
     let reporter = TermReporter::new();
     let plan = install::plan_update(install, &reporter)?;

@@ -17,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::fsutil;
@@ -261,6 +261,21 @@ pub fn restore(game_dir: &Path, name: Option<&str>) -> Result<Restored> {
     }
     .clone();
 
+    // The manifest is a file in the game folder, so a name in it that could
+    // reach outside the game folder or the backup is refused, not followed.
+    if let Some(bad) = entry
+        .manifest
+        .whole
+        .iter()
+        .chain(&entry.manifest.merged)
+        .find(|name| !is_top_level_name(name))
+    {
+        bail!(
+            "backup {} lists {bad:?}, which isn't a plain name in the game folder; not restoring it",
+            entry.name
+        );
+    }
+
     let mut replaced = Backup::new(game_dir, format!("before restoring {}", entry.name));
     for name in &entry.manifest.whole {
         let from = entry.path.join(name);
@@ -290,6 +305,12 @@ pub fn restore(game_dir: &Path, name: Option<&str>) -> Result<Restored> {
         restored: entry,
         replaced,
     })
+}
+
+/// A single file or folder name, with no `..` or path separators.
+fn is_top_level_name(name: &str) -> bool {
+    let path = Path::new(name);
+    crate::archive::is_plain_relative(path) && path.components().count() == 1
 }
 
 /// Deletes every backup in the game folder. Returns how many bytes that
@@ -444,6 +465,22 @@ mod tests {
         restore(&dir, None).unwrap();
         assert!(dir.join("reshade-shaders").is_dir());
         assert_eq!(fs::read_to_string(dir.join("dxgi.dll")).unwrap(), "old");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_manifest_names_outside_the_game_folder() {
+        let dir = temp_dir("escape");
+        let backup = dir.join(DIR).join("1795577968-000000000");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(
+            backup.join(MANIFEST),
+            r#"{"note": "x", "whole": ["../outside"], "merged": []}"#,
+        )
+        .unwrap();
+        let err = format!("{:#}", restore(&dir, None).unwrap_err());
+        assert!(err.contains("isn't a plain name"), "{err}");
+        assert!(backup.is_dir(), "the backup is left as it is");
         fs::remove_dir_all(&dir).unwrap();
     }
 

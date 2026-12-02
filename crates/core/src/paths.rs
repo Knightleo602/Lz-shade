@@ -67,3 +67,32 @@ pub fn backup_dir() -> Result<PathBuf> {
 pub fn state_file() -> Result<PathBuf> {
     Ok(data_dir()?.join("state.json"))
 }
+
+/// The copy of lzshade the add-on runs.
+pub fn bin_dir() -> Result<PathBuf> {
+    Ok(data_dir()?.join("bin"))
+}
+
+/// What the background download prints.
+pub fn download_log() -> Result<PathBuf> {
+    Ok(data_dir()?.join("download.log"))
+}
+
+/// Held while a download into the cache runs, so two never write the same
+/// file at once.
+pub fn download_lock() -> Result<PathBuf> {
+    Ok(data_dir()?.join("download.lock"))
+}
+
+/// Names lzshade creates in [`data_dir`], so `uninstall --purge` deletes
+/// those and never anything else that happens to share the folder. (The
+/// download lock is left to the end, since the purge holds it.)
+pub const DATA_ENTRIES: &[&str] = &[
+    "cache",
+    "backups",
+    "bin",
+    "state.json",
+    "state.json.tmp",
+    "state.json.lzshade-tmp",
+    "download.log",
+];

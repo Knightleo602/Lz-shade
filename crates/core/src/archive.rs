@@ -27,12 +27,6 @@ pub fn read_entry(zip_path: &Path, name: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Extracts files into `dest`.
-///
-/// `map` gets each file's path inside the zip and returns where it should go
-/// under `dest`, or `None` to skip it. Symlinks in the zip are skipped, and a
-/// symlink already at a destination path is replaced rather than written through.
-/// Returns how many files were written.
 /// The path of every file and folder in the zip. Entries with unsafe paths
 /// are left out; [`extract`] refuses those anyway.
 pub fn entry_names(zip_path: &Path) -> Result<Vec<PathBuf>> {
@@ -47,6 +41,12 @@ pub fn entry_names(zip_path: &Path) -> Result<Vec<PathBuf>> {
     Ok(names)
 }
 
+/// Extracts files into `dest`.
+///
+/// `map` gets each file's path inside the zip and returns where it should go
+/// under `dest`, or `None` to skip it. Symlinks in the zip are skipped, and a
+/// symlink already at a destination path is replaced rather than written through.
+/// Returns how many files were written.
 pub fn extract(
     zip_path: &Path,
     dest: &Path,

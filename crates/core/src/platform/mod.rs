@@ -14,6 +14,9 @@
 //! - `steam_roots()`: Steam's own folders, to read its library list from
 //! - `make_executable(path)`: lets a copied binary run
 //! - `detach(command)`: keeps a background process apart from the game
+//! - `ScriptTree`: starts a script so that, if it runs too long, it can be
+//!   stopped along with whatever it started
+//! - `same_file(file, path)`: whether a path still names an open file
 //! - `keep_stdio_private()`: stops processes lzshade starts from holding on
 //!   to its stdin and stdout, which the add-on waits on
 //! - `reshade_cache_dirs(prefix)`: where ReShade keeps compiled shaders
@@ -34,3 +37,87 @@ pub const BINARY_NAME: &str = if cfg!(windows) {
 } else {
     "lzshade"
 };
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File};
+    use std::path::Path;
+    use std::process::Command;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// A script that starts a process through one that exits at once, so the
+    /// process outlives its parent, then waits. The process makes `started`,
+    /// then `done` two seconds later.
+    fn orphan_maker(started: &Path, done: &Path) -> Command {
+        #[cfg(unix)]
+        {
+            let mut command = Command::new("sh");
+            command.args([
+                "-c",
+                &format!(
+                    "(sh -c \"touch '{}'; sleep 2; touch '{}'\" &); sleep 30",
+                    started.display(),
+                    done.display()
+                ),
+            ]);
+            command
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut command = Command::new("cmd");
+            command.raw_arg(format!(
+                "/c cmd /c start \"\" /b powershell -NoProfile -NonInteractive -Command \
+                 \"Set-Content -LiteralPath '{}' -Value x; Start-Sleep 2; \
+                 Set-Content -LiteralPath '{}' -Value x\" & ping -n 30 127.0.0.1 >nul",
+                started.display(),
+                done.display()
+            ));
+            command
+        }
+    }
+
+    #[test]
+    fn a_killed_script_takes_processes_that_outlived_their_parent_with_it() {
+        let dir = std::env::temp_dir().join(format!("lzshade-test-tree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (started, done) = (dir.join("started"), dir.join("done"));
+
+        let (mut child, tree) = ScriptTree::spawn(&mut orphan_maker(&started, &done)).unwrap();
+        let waiting = Instant::now();
+        while !started.exists() {
+            assert!(
+                waiting.elapsed() < Duration::from_secs(30),
+                "the process never started"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        tree.kill(&mut child);
+        let _ = child.wait();
+        thread::sleep(Duration::from_secs(3));
+        let outlived = done.exists();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!outlived, "a process the script started outlived it");
+    }
+
+    #[test]
+    fn tells_a_replaced_file_from_the_one_still_open() {
+        let dir = std::env::temp_dir().join(format!("lzshade-test-same-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("download.lock");
+
+        let open = File::create(&path).unwrap();
+        assert!(same_file(&open, &path));
+        fs::rename(&path, dir.join("old.lock")).unwrap();
+        assert!(!same_file(&open, &path));
+        File::create(&path).unwrap();
+        assert!(!same_file(&open, &path));
+        drop(open);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
