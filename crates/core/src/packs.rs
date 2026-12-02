@@ -2,11 +2,11 @@
 //!
 //! Each pack has a file of its own, apart from the games: lzshade ships some
 //! (`packs/` in its repository, built into the binary), and more can go in
-//! `~/.config/lzshade/packs/<name>.yaml`, where a file with a built-in
-//! pack's name replaces it. A game gets the packs its file lists in
-//! `packs:`. A pack file can say which games it suits (by exe name, Steam
-//! app id or game id), which only suggests it: `lzshade game add` lists it
-//! for a game that matches.
+//! lzshade's packs folder (`~/.config/lzshade/packs/` on Linux) as
+//! `<name>.yaml`, where a file with a built-in pack's name replaces it. A
+//! game gets the packs its file lists in `packs:`. A pack file can say which
+//! games it suits (by exe name, Steam app id or game id), which only
+//! suggests it: `lzshade game add` lists it for a game that matches.
 //!
 //! lzshade knows nothing about any one pack. A pack file has a `check`
 //! script that prints the latest release as `version=<v>` and `url=<zip>`

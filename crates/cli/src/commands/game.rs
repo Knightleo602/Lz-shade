@@ -418,8 +418,8 @@ fn list() -> Result<()> {
     let games = Games::load()?;
     if games.ids().is_empty() {
         println!(
-            "lzshade isn't looking after any games yet. `lzshade game add ffxiv` adds FFXIV, \
-             and `lzshade game add <id> --steam <app>` a Steam game."
+            "lzshade isn't looking after any games yet. `lzshade game add --steam <app>` adds \
+             a Steam game, and `lzshade game add --game-path <folder>` a game in a folder."
         );
         return Ok(());
     }

@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-/// Lazy ReShade and shader manager for Wine and Proton games on Linux.
+/// Lazy ReShade and shader manager for games on Linux (Wine and Proton) and
+/// Windows.
 #[derive(Parser)]
 #[command(name = "lzshade", version, about)]
 pub struct Cli {
@@ -30,14 +31,14 @@ pub struct Cli {
 pub enum Command {
     /// Add, remove or list the games lzshade looks after
     ///
-    /// Each game has a YAML file in ~/.config/lzshade/games/ saying how to
-    /// find it and what it gets: shader packs and repos, ReShade.ini
-    /// settings, and scripts run around updates and as the game starts.
+    /// Each game has a YAML file in lzshade's games folder (`game list` shows
+    /// each one) saying how to find it and what it gets: shader packs and
+    /// repos, ReShade.ini settings, and scripts run around updates and as the
+    /// game starts.
     ///
-    /// `game add ffxiv` copies the file lzshade ships for FFXIV.
     /// `game add --game-path <folder>` or `game add --steam <app>` writes one
-    /// for any game, and with an id like `ffxiv` as well, uses that game's
-    /// file at that place.
+    /// for any game. `game add <id>` copies a ready-made file lzshade ships
+    /// (like `ffxiv`), and with a place as well, uses that file at that place.
     Game {
         #[command(subcommand)]
         command: GameCommand,
@@ -155,14 +156,15 @@ pub enum GameCommand {
         #[arg(long)]
         name: Option<String>,
 
-        /// The game's graphics API, written into its file (default: read
-        /// from the exe each install); with --game-path or --steam
+        /// The game's graphics API, written into its file (default: what
+        /// lzshade installed for before, else read from the exe); with
+        /// --game-path or --steam
         #[arg(long, value_enum)]
         api: Option<ApiArg>,
 
-        /// Whether the game is 32 or 64-bit, written into its file
-        /// (default: read from the exe each install); with --game-path or
-        /// --steam
+        /// Whether the game is 32 or 64-bit, written into its file (default:
+        /// what lzshade installed for before, else read from the exe); with
+        /// --game-path or --steam
         #[arg(long, value_enum)]
         bits: Option<BitsArg>,
     },
