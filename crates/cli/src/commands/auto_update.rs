@@ -40,7 +40,10 @@ pub fn run(overrides: &Overrides, state: Option<OnOff>) -> Result<()> {
             command_for(&install.id, "update")
         );
     }
-    let bits = State::load(&install.id)?.bitness();
+    // The add-on that goes with what was installed, or would be.
+    let bits = install
+        .renderer(&State::load(&install.id)?)
+        .map_or(Bitness::Bits64, |renderer| renderer.bits);
     if !addon::is_installed(game_dir, bits) {
         println!();
         println!("{}", addon_missing_note(&install.id, bits));

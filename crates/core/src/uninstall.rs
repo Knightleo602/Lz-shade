@@ -133,7 +133,7 @@ fn game_files(
     packs: &[Pack],
 ) -> Result<(Vec<PathBuf>, Option<String>)> {
     let reshade_dll = state.reshade_dll_name();
-    let mut names: Vec<&str> = vec![reshade_dll];
+    let mut names: Vec<&str> = reshade_dll.into_iter().collect();
     names.extend(addon::FILE_NAMES);
     names.extend(GAME_FILES);
     for pack in packs {
@@ -150,13 +150,13 @@ fn game_files(
         if path.symlink_metadata().is_err() {
             continue;
         }
-        if name == reshade_dll
+        if Some(name) == reshade_dll
             && !matches!(
-                reshade::installed(game_dir, reshade_dll)?,
+                reshade::installed(game_dir, name)?,
                 Installed::Reshade { .. }
             )
         {
-            foreign_dll = Some(reshade_dll.to_owned());
+            foreign_dll = Some(name.to_owned());
             continue;
         }
         files.push(path);
@@ -287,11 +287,11 @@ pub fn run(
     }
 
     // This must run before a purge deletes the data folder holding Wine's copy.
-    let d3dcompiler = if plan.installed_here && state.owns_d3dcompiler() {
+    let d3dcompiler = if plan.installed_here && state.d3dcompiler_installed {
         reporter.step("Restoring Wine's d3dcompiler_47.dll");
         d3dcompiler::uninstall(
             install,
-            state.owns_d3dcompiler(),
+            state.d3dcompiler_installed,
             state.d3dcompiler_backup.as_deref(),
         )?
     } else {
@@ -367,13 +367,13 @@ mod tests {
         );
         assert_eq!(foreign, None);
 
-        // A record from before lzshade knew other APIs means dxgi.dll, and
-        // a dxgi.dll that isn't ReShade stays.
-        let old = State {
-            reshade_version: Some("6.8.0".into()),
-            ..State::default()
+        // A dxgi.dll that isn't ReShade stays, even where lzshade installed
+        // ReShade as dxgi.dll.
+        let dxgi = State {
+            reshade_dll: Some("dxgi.dll".into()),
+            ..d3d9
         };
-        let (files, foreign) = game_files(&game, &old, &[]).unwrap();
+        let (files, foreign) = game_files(&game, &dxgi, &[]).unwrap();
         assert_eq!(names(&files), ["lzshade.addon32", "ReShade.ini"]);
         assert_eq!(foreign.as_deref(), Some("dxgi.dll"));
         fs::remove_dir_all(&game).unwrap();

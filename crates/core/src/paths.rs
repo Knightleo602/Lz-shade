@@ -41,18 +41,6 @@ pub fn games_dir() -> Result<PathBuf> {
     Ok(config_dir()?.join("games"))
 }
 
-/// Every game in one file, from before the games folder. Read once and
-/// moved into it.
-pub fn legacy_games_file() -> Result<PathBuf> {
-    Ok(config_dir()?.join("games.json"))
-}
-
-/// The only game's extra shader repositories, from before games.json. Read
-/// once and moved into the games folder.
-pub fn repos_file() -> Result<PathBuf> {
-    Ok(config_dir()?.join("repos.json"))
-}
-
 /// Downloaded installers and packages.
 pub fn cache_dir() -> Result<PathBuf> {
     Ok(data_dir()?.join("cache"))
