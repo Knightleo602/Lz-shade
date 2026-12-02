@@ -82,6 +82,8 @@ namespace
 		released,
 	};
 	std::atomic<phase> g_phase = phase::checking;
+	// Whether this load of the add-on has started its update.
+	bool g_update_started = false;
 	// Set once the worker is done, lzshade's work and all.
 	HANDLE g_finished = nullptr;
 	ULONGLONG g_started = 0;
@@ -678,8 +680,10 @@ namespace
 		g_started = GetTickCount64();
 		// ReShade unloads its add-ons when the game releases its last device,
 		// which some games do with a throwaway device before the real one.
-		// The worker holds a reference of its own, so the add-on stays loaded
-		// until the worker is done rather than being unloaded under it.
+		// The worker holds a reference of its own, so the add-on's code stays
+		// loaded until the worker is done rather than being unloaded under
+		// it. (Registration follows ReShade's loads and unloads on its own,
+		// through AddonInit and AddonUninit.)
 		HMODULE self = nullptr;
 		if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&g_module), &self))
 		{
@@ -964,25 +968,39 @@ namespace
 	}
 }
 
+// ReShade calls AddonInit each time it loads its add-ons (as the game makes
+// its first device) and AddonUninit each time it unloads them (after the
+// game releases its last one). Registering here rather than in DllMain keeps
+// the add-on registered exactly while ReShade has it loaded, even when the
+// update worker keeps the DLL itself loaded across an unload.
+extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE reshade_module)
+{
+	if (!reshade::register_addon(addon_module, reshade_module))
+		return false;
+	reshade::register_overlay(nullptr, &draw_settings);
+	reshade::register_event<reshade::addon_event::init_effect_runtime>(&on_init_effect_runtime);
+	reshade::register_event<reshade::addon_event::reshade_overlay>(&on_overlay);
+	// A reload while the worker still holds the DLL finds the update
+	// already running.
+	if (!g_update_started)
+	{
+		g_update_started = true;
+		start_update();
+	}
+	return true;
+}
+
+extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon_module, HMODULE reshade_module)
+{
+	reshade::unregister_event<reshade::addon_event::reshade_overlay>(&on_overlay);
+	reshade::unregister_event<reshade::addon_event::init_effect_runtime>(&on_init_effect_runtime);
+	reshade::unregister_overlay(nullptr, &draw_settings);
+	reshade::unregister_addon(addon_module, reshade_module);
+}
+
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
 {
-	switch (reason)
-	{
-	case DLL_PROCESS_ATTACH:
-		if (!reshade::register_addon(module))
-			return FALSE;
+	if (reason == DLL_PROCESS_ATTACH)
 		g_module = module;
-		reshade::register_overlay(nullptr, &draw_settings);
-		reshade::register_event<reshade::addon_event::init_effect_runtime>(&on_init_effect_runtime);
-		reshade::register_event<reshade::addon_event::reshade_overlay>(&on_overlay);
-		start_update();
-		break;
-	case DLL_PROCESS_DETACH:
-		reshade::unregister_event<reshade::addon_event::reshade_overlay>(&on_overlay);
-		reshade::unregister_event<reshade::addon_event::init_effect_runtime>(&on_init_effect_runtime);
-		reshade::unregister_overlay(nullptr, &draw_settings);
-		reshade::unregister_addon(module);
-		break;
-	}
 	return TRUE;
 }

@@ -8,6 +8,7 @@
 #   1. with nothing to update, the game is let go and the on_launch hook runs
 #   2. a pack update goes in before ReShade is let load shaders
 #   3. a failed update lets the game go and says why
+#   4. an update still holds shaders when a throwaway device comes first
 #
 # Needs Wine, the mingw-w64 compiler, Python 3 and the network (to fetch
 # ReShade). Usage, from the repository:
@@ -105,7 +106,7 @@ make_pack 1.0
 "$lzshade" --game testgame install </dev/null
 
 run_game() {
-	(cd "$game/bin" && "$wine" ./host.exe 2 1000 0) >"$work/host.log" 2>&1 || fail "the stand-in game failed"
+	(cd "$game/bin" && "$wine" ./host.exe 2 1000 0 "${1:-0}") >"$work/host.log" 2>&1 || fail "the stand-in game failed"
 }
 
 step "1. Nothing to update"
@@ -130,5 +131,12 @@ run_game
 in_order "Update failed" "init_effect_runtime returned"
 has "[lzshade##result] lzshade: update failed"
 cp "$work/state.json" "$work/data/state.json"
+
+step "4. A throwaway device before the real one"
+make_pack 1.2
+run_game 1
+in_order "released the throwaway device" "init_effect_runtime returned"
+in_order "Updated testpack 1.2." "init_effect_runtime returned"
+[ "$(grep -c "on_launch ran" "$work/host.log")" = 1 ] || fail "the update didn't run exactly once"
 
 printf '\nAll add-on tests passed.\n'

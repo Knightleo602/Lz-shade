@@ -79,6 +79,12 @@ fn print_summary(summary: &Summary, plan: &uninstall::Plan, install: &GameInstal
     for dir in &plan.purge_dirs {
         row("deleted", &dir.display().to_string());
     }
+    for dir in &plan.kept_dirs {
+        row(
+            "kept",
+            &format!("{}: it holds files lzshade didn't make", dir.display()),
+        );
+    }
     if !plan.purge_dirs.is_empty() && !plan.other_games.is_empty() {
         row(
             "kept",
