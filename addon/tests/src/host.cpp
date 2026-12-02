@@ -2,9 +2,11 @@
 // game creates its device), waits DEVICE_MS, then has ReShade set up its
 // effect runtime, which the add-on may hold. Then runs ~60 frames a second
 // so the add-on can show its result. Every SHOT_MS while the add-on's
-// progress window is up, saves a picture of it as shot-N.bmp.
+// progress window is up, saves a picture of it as shot-N.bmp. With RELOAD
+// set to 1, the game first makes and releases a throwaway device, so
+// ReShade unloads the add-on and loads it again.
 //
-// Usage: host.exe [RUN_SECONDS] [DEVICE_MS] [SHOT_MS]
+// Usage: host.exe [RUN_SECONDS] [DEVICE_MS] [SHOT_MS] [RELOAD]
 #include <windows.h>
 #define ImTextureID ImU64
 #include <imgui.h>
@@ -82,6 +84,7 @@ int main(int argc, char **argv)
 	const ULONGLONG run_ms = (argc > 1 ? atoi(argv[1]) : 15) * 1000ULL;
 	const ULONGLONG device_ms = argc > 2 ? atoi(argv[2]) : 1000;
 	const UINT_PTR shot_ms = argc > 3 ? atoi(argv[3]) : 0;
+	const bool reload = argc > 4 && atoi(argv[4]) != 0;
 
 	WNDCLASSW window_class = {};
 	window_class.lpfnWndProc = &DefWindowProcW;
@@ -98,9 +101,36 @@ int main(int argc, char **argv)
 	std::wstring dir = exe;
 	dir.erase(dir.find_last_of(L'\\') + 1);
 
+	// As ReShade loads and unloads its add-ons.
 	const HMODULE reshade = LoadLibraryW((dir + L"fake_reshade.dll").c_str());
-	const HMODULE addon = LoadLibraryExW((dir + L"lzshade.addon64").c_str(), nullptr,
-		LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+	const std::wstring addon_path = dir + L"lzshade.addon64";
+	const auto load_addon = [&]() -> HMODULE {
+		const HMODULE addon = LoadLibraryExW(addon_path.c_str(), nullptr,
+			LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+		if (addon == nullptr)
+			return nullptr;
+		const auto addon_init = reinterpret_cast<bool (*)(HMODULE, HMODULE)>(GetProcAddress(addon, "AddonInit"));
+		if (addon_init == nullptr || !addon_init(addon, reshade))
+		{
+			FreeLibrary(addon);
+			return nullptr;
+		}
+		return addon;
+	};
+	const auto unload_addon = [&](HMODULE addon) {
+		const auto addon_uninit = reinterpret_cast<void (*)(HMODULE, HMODULE)>(GetProcAddress(addon, "AddonUninit"));
+		if (addon_uninit != nullptr)
+			addon_uninit(addon, reshade);
+		FreeLibrary(addon);
+	};
+	HMODULE addon = reshade != nullptr ? load_addon() : nullptr;
+	if (addon != nullptr && reload)
+	{
+		pump();
+		unload_addon(addon);
+		printf("[host  %5llu ms] released the throwaway device\n", GetTickCount64() - g_start);
+		addon = load_addon();
+	}
 	if (reshade == nullptr || addon == nullptr)
 	{
 		printf("[host] loading failed: %lu\n", GetLastError());
@@ -141,6 +171,6 @@ int main(int argc, char **argv)
 		Sleep(16);
 	}
 	printf("[host  %5llu ms] %llu frames, longest %llu ms\n", GetTickCount64() - g_start, frames, longest);
-	FreeLibrary(addon);
+	unload_addon(addon);
 	return 0;
 }
