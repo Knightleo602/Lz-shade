@@ -91,9 +91,13 @@ fn version_resource(compiler: &Path, out_dir: &Path) -> Option<PathBuf> {
         Some(prefix) => format!("{prefix}windres"),
         None => "windres".to_owned(),
     };
+    // mingw-w64 builds for Windows name it plain windres, next to the compiler.
     let windres = compiler
         .parent()
-        .and_then(|dir| with_exe_suffix(&dir.join(&windres_name)))
+        .and_then(|dir| {
+            with_exe_suffix(&dir.join(&windres_name))
+                .or_else(|| with_exe_suffix(&dir.join("windres")))
+        })
         .or_else(|| find_program(&windres_name));
     let Some(windres) = windres else {
         println!(

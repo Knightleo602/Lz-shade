@@ -17,7 +17,7 @@ jobs:
     # 24.04's mingw-w64 builds the add-on's C++20.
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install mingw-w64 (for the add-on) and musl (for release builds)
         run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64 musl-tools
       - name: Install Rust
@@ -37,11 +37,11 @@ jobs:
 
   windows:
     name: Windows
-    # No mingw-w64 here, so lzshade builds without its add-on; the Linux job
-    # builds the add-on, and the Windows release is cross-built there.
+    # The runner ships mingw-w64 (C:\mingw64), so this builds the add-on on
+    # Windows too. The Windows release is still cross-built on Linux.
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal --component clippy
