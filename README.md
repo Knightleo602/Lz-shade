@@ -530,10 +530,21 @@ into a throwaway game folder and prefix, and checks that an update goes in
 before ReShade loads shaders and that a failed update lets the game go. It
 needs Wine, mingw-w64 and the network (`WINE=` picks the wine binary).
 
-CI runs fmt, clippy and the tests on Linux and Windows for every push.
-Pushing a version tag (`v0.2.0`, matching `Cargo.toml`) builds a static Linux
-binary and a Windows one and publishes them with checksums as a GitHub
-release.
+CI runs each check as its own job, so the run's graph shows which one failed:
+
+| Job | Runs on | Needs |
+|---|---|---|
+| Format | Linux | |
+| Clippy | Linux, Windows | |
+| Test | Linux, Windows | |
+| Pack check scripts | Linux, Windows (network) | Test |
+| Release build | Linux, cross-building for Linux (static, musl) and Windows | Format, Clippy, Test |
+
+The release build's packages are kept as the run's artifacts for a week.
+Pushing a version tag (`v0.2.0`, matching `Cargo.toml`) checks the version,
+runs all of CI, and publishes those packages with checksums as a GitHub
+release. Shared set-up (Rust, mingw-w64, musl, caching) lives in
+`.github/actions/setup-rust`.
 
 ## Layout
 
@@ -544,7 +555,7 @@ release.
 | `crates/core` | The library: game files, hooks, finding games, ReShade, d3dcompiler, packs, repos, state. `platform/` holds what differs between Linux and Windows. |
 | `crates/cli` | The `lzshade` command: `commands/` (one module per subcommand), `launch.rs` (game-start update), `background.rs`, `output.rs` |
 | `addon/` | The game-start ReShade add-on (C++) with ReShade's API headers and Dear ImGui's header. `addon/tests/` tests it under Wine. |
-| `.github/workflows/` | CI and releases |
+| `.github/` | CI, the release build and releases (`workflows/`), and their shared set-up (`actions/`) |
 
 ## Roadmap
 
