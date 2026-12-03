@@ -1,6 +1,6 @@
 //! `lzshade status`, for one game or every installed one.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use lzshade_core::game::{Overrides, Source};
 use lzshade_core::pe::Bitness;
 use lzshade_core::reshade::Installed;
@@ -16,13 +16,29 @@ use crate::output::{
 pub fn run(overrides: &Overrides, json: bool) -> Result<()> {
     let targets = targets(overrides)?;
     if json {
-        let mut all = Vec::new();
+        let mut all = Vec::with_capacity(targets.len());
+        let mut failed = Vec::new();
         for target in targets {
-            all.push(status::collect(target.install?)?);
+            match target.install.and_then(status::collect) {
+                Ok(status) => all.push(serde_json::to_value(status)?),
+                Err(err) => {
+                    failed.push(target.id.clone());
+                    all.push(serde_json::json!({
+                        "id": target.id,
+                        "name": target.name,
+                        "error": format!("{err:#}"),
+                    }));
+                }
+            }
         }
-        match all.as_slice() {
-            [one] => println!("{}", serde_json::to_string_pretty(one)?),
-            _ => println!("{}", serde_json::to_string_pretty(&all)?),
+        println!("{}", serde_json::to_string_pretty(&all)?);
+        if !failed.is_empty() {
+            let label = if failed.len() == 1 {
+                "one game"
+            } else {
+                "some games"
+            };
+            bail!("{label} didn't finish: {}", failed.join(", "));
         }
         return Ok(());
     }

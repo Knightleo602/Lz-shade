@@ -25,6 +25,9 @@ use crate::{fsutil, ini, paths, platform};
 /// ReShade `*.addon32` (and either loads `*.addon`, which lzshade doesn't
 /// use, since each build only works in one).
 pub const FILE_NAMES: [&str; 2] = ["lzshade.addon64", "lzshade.addon32"];
+/// Left behind briefly on Windows when replacing a loaded add-on from inside
+/// the running game; ReShade ignores this extension.
+pub const OLD_FILE_NAMES: [&str; 2] = ["lzshade.addon64.old", "lzshade.addon32.old"];
 
 /// The add-on's file name for a game of `bits`.
 pub fn file_name(bits: Bitness) -> &'static str {
@@ -120,16 +123,21 @@ pub fn install(game_dir: &Path, bits: Bitness) -> Result<()> {
     };
     let path = game_dir.join(file_name(bits));
     if fs::read(&path).ok().as_deref() != Some(addon) {
-        fsutil::write_atomic(&path, addon)?;
+        replace_loaded(&path, addon)?;
+    } else {
+        let _ = fs::remove_file(old_path(&path));
     }
     let other = game_dir.join(other_file_name(bits));
     if other.exists() {
         fs::remove_file(&other).with_context(|| format!("removing {}", other.display()))?;
     }
+    let _ = fs::remove_file(old_path(&other));
 
     let helper = helper_path()?;
     if !helper_is_current(&helper)? {
         copy_self_to(&helper)?;
+    } else {
+        let _ = fs::remove_file(old_path(&helper));
     }
 
     let mut ini = read_ini(game_dir)?;
@@ -141,6 +149,17 @@ pub fn install(game_dir: &Path, bits: Bitness) -> Result<()> {
         ini = ini::set(&ini, SECTION, AUTO_UPDATE_KEY, Some("1"));
     }
     write_ini(game_dir, &ini)
+}
+
+/// Best-effort removal of `.old` binaries left over from replacing a loaded
+/// add-on or helper on Windows.
+pub fn cleanup_old(game_dir: &Path) {
+    for name in OLD_FILE_NAMES {
+        let _ = fs::remove_file(game_dir.join(name));
+    }
+    if let Ok(helper) = helper_path() {
+        let _ = fs::remove_file(old_path(&helper));
+    }
 }
 
 /// Whether updates at game start would need the add-on to load: lzshade
@@ -206,8 +225,38 @@ fn copy_self_to(helper: &Path) -> Result<()> {
         .parent()
         .context("helper path has no parent folder")?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    fsutil::write_atomic(helper, &bytes)?;
+    replace_loaded(helper, &bytes)?;
     platform::make_executable(helper)
+}
+
+/// Replaces a DLL or executable that may be loaded by a running process on
+/// Windows. Windows refuses to overwrite a mapped image, but allows renaming
+/// it out of the way; any leftover `.old` copy is removed on a later run.
+fn replace_loaded(path: &Path, bytes: &[u8]) -> Result<()> {
+    let old = old_path(path);
+    let _ = fs::remove_file(&old);
+    let moved = if path.symlink_metadata().is_ok() {
+        fs::rename(path, &old).with_context(|| format!("moving {} aside", path.display()))?;
+        true
+    } else {
+        false
+    };
+    if let Err(err) = fsutil::write_atomic(path, bytes) {
+        if moved {
+            let _ = fs::rename(&old, path);
+        }
+        return Err(err);
+    }
+    if moved {
+        let _ = fs::remove_file(&old);
+    }
+    Ok(())
+}
+
+fn old_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".old");
+    PathBuf::from(name)
 }
 
 /// ReShade.ini's text, or nothing if it doesn't exist yet.
@@ -273,5 +322,23 @@ mod tests {
         assert!(is_true(" True"));
         assert!(!is_true("0"));
         assert!(!is_true(""));
+    }
+
+    #[test]
+    fn replaces_existing_binary_via_old_path() {
+        let dir =
+            std::env::temp_dir().join(format!("lzshade-test-addon-replace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join(FILE_NAMES[0]);
+        let stale = dir.join(OLD_FILE_NAMES[0]);
+        fs::write(&target, b"old-binary").unwrap();
+        fs::write(&stale, b"stale-binary").unwrap();
+
+        replace_loaded(&target, b"new-binary").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new-binary");
+        assert!(!stale.exists());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -75,11 +75,14 @@ pub fn set(text: &str, section: &str, key: &str, value: Option<&str>) -> String 
 }
 
 fn section_name(line: &str) -> Option<&str> {
-    line.trim().strip_prefix('[')?.strip_suffix(']')
+    line.trim_start_matches('\u{feff}')
+        .trim()
+        .strip_prefix('[')?
+        .strip_suffix(']')
 }
 
 fn key_value(line: &str) -> Option<(&str, &str)> {
-    let trimmed = line.trim_start();
+    let trimmed = line.trim_start_matches('\u{feff}').trim_start();
     if trimmed.starts_with([';', '#']) {
         return None;
     }
@@ -137,5 +140,17 @@ mod tests {
         assert!(!out.contains("IntermediateCachePath"));
         assert!(out.ends_with("KeyOverlay=113,0,1,0\r\n"));
         assert!(!out.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn handles_utf8_bom() {
+        let bom = format!("\u{feff}{SAMPLE}");
+        assert_eq!(
+            get(&bom, "GENERAL", "EffectSearchPaths"),
+            Some(r".\reshade-shaders\Shaders\**")
+        );
+        let out = set(&bom, "GENERAL", "NoDebugInfo", Some("1"));
+        assert_eq!(out.matches("[GENERAL]").count(), 1, "{out}");
+        assert_eq!(get(&out, "GENERAL", "NoDebugInfo"), Some("1"));
     }
 }

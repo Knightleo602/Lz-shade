@@ -163,6 +163,7 @@ struct Outcome {
     postponed: Vec<String>,
     deferred: Vec<String>,
     hook_skipped: bool,
+    busy: bool,
 }
 
 fn update(install: &GameInstall) -> Result<String> {
@@ -173,8 +174,11 @@ fn update(install: &GameInstall) -> Result<String> {
     let mut outcome = Outcome::default();
     if !plan.is_up_to_date() {
         outcome.deferred = plan.defer_uncached();
-        if !outcome.deferred.is_empty() {
-            background::start(install)?;
+        if !outcome.deferred.is_empty()
+            && let Err(err) = background::start(install)
+        {
+            say(&format!("Couldn't start background download: {err:#}"));
+            outcome.deferred.clear();
         }
     }
     let work = !plan.is_up_to_date();
@@ -183,13 +187,24 @@ fn update(install: &GameInstall) -> Result<String> {
     }
 
     let pending = if work { pending(&plan) } else { Vec::new() };
+    let Some(lock) = install::try_lock(&install.id)? else {
+        outcome.busy = true;
+        return Ok(result_line(&outcome));
+    };
     if !may_install() {
         outcome.postponed = pending.into_iter().map(|(name, _)| name).collect();
         outcome.hook_skipped = on_launch;
         return Ok(result_line(&outcome));
     }
     let changes = if work {
-        install::apply(install, &plan, &ApplyOptions { from_game: true }, &reporter)?.changes
+        install::apply_locked(
+            install,
+            &plan,
+            &ApplyOptions { from_game: true },
+            &lock,
+            &reporter,
+        )?
+        .changes
     } else {
         Vec::new()
     };
@@ -229,6 +244,9 @@ fn pending(plan: &Plan) -> Vec<(String, bool)> {
             .filter(|repo| repo.action.is_needed())
             .map(|repo| (repo.repo.name.clone(), false)),
     );
+    if !plan.search_paths.is_empty() {
+        pending.push(("ReShade.ini search paths".to_owned(), true));
+    }
     if plan.reshade.is_needed() {
         pending.push((format!("ReShade {}", plan.reshade_version), true));
     }
@@ -245,7 +263,11 @@ fn result_line(outcome: &Outcome) -> String {
     if !outcome.done.is_empty() {
         sentences.push(format!("Updated {}.", outcome.done.join(", ")));
     }
-    if !outcome.postponed.is_empty() {
+    if outcome.busy {
+        sentences.push(
+            "Another lzshade update is already running; leaving this one for next time.".to_owned(),
+        );
+    } else if !outcome.postponed.is_empty() {
         sentences.push(format!(
             "{} will go in next time the game starts; the check took too long this time.",
             outcome.postponed.join(", ")
@@ -278,18 +300,24 @@ fn say(line: &str) {
 ///
 /// The add-on holds ReShade's first shader load while lzshade runs and
 /// answers `go`; if lzshade took so long that the add-on let ReShade carry
-/// on, it answers `later`, since ReShade may be reading the files. With
-/// nobody listening (stdin is a terminal), or the add-on hanging up because
-/// the game closed, nothing is reading them, so it goes ahead.
+/// on, it answers `later`, since ReShade may be reading the files. If the
+/// add-on isn't on the other end (EOF or a read error, such as when the
+/// connection closed after a timeout), this returns `false` so lzshade never
+/// mutates shader folders while ReShade may be loading them. Only an
+/// interactive terminal (manual testing) goes ahead without asking.
 fn may_install() -> bool {
     if io::stdin().is_terminal() {
         return true;
     }
     say(&format!("{CONTROL}install"));
+    read_install_permission(io::stdin().lock())
+}
+
+fn read_install_permission(mut input: impl io::BufRead) -> bool {
     let mut answer = String::new();
-    match io::stdin().read_line(&mut answer) {
-        Ok(0) | Err(_) => true,
-        Ok(_) => answer.trim() != "later",
+    match input.read_line(&mut answer) {
+        Ok(0) | Err(_) => false,
+        Ok(_) => answer.trim() == "go",
     }
 }
 
@@ -357,5 +385,27 @@ mod tests {
             }),
             "The on_launch hook didn't run; the check took too long this time."
         );
+        assert_eq!(
+            line(Outcome {
+                busy: true,
+                ..Outcome::default()
+            }),
+            "Another lzshade update is already running; leaving this one for next time."
+        );
+    }
+
+    #[test]
+    fn install_permission_postpones_on_eof_or_later() {
+        assert!(read_install_permission(io::Cursor::new("go\n")));
+        assert!(read_install_permission(io::Cursor::new("go\r\n")));
+        assert!(!read_install_permission(io::Cursor::new("later\n")));
+        assert!(!read_install_permission(io::Cursor::new("")));
+        struct Broken;
+        impl io::Read for Broken {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+            }
+        }
+        assert!(!read_install_permission(io::BufReader::new(Broken)));
     }
 }

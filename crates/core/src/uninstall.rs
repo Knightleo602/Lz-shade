@@ -135,6 +135,7 @@ fn game_files(
     let reshade_dll = state.reshade_dll_name();
     let mut names: Vec<&str> = reshade_dll.into_iter().collect();
     names.extend(addon::FILE_NAMES);
+    names.extend(addon::OLD_FILE_NAMES);
     names.extend(GAME_FILES);
     for pack in packs {
         for name in pack.folders.iter().chain(&pack.if_missing) {
@@ -175,7 +176,7 @@ fn game_files(
 fn holds_only_lzshade_files(path: &Path) -> bool {
     let name = path.file_name().and_then(|name| name.to_str());
     if !path.is_dir() {
-        return !matches!(name, Some("bin" | "cache" | "backups"));
+        return !matches!(name, Some("bin" | "cache" | "backups" | "locks"));
     }
     match name {
         Some("bin") => every_entry(path, |_, name, is_dir| {
@@ -192,6 +193,7 @@ fn holds_only_lzshade_files(path: &Path) -> bool {
         Some("backups") => every_entry(path, |path, _, is_dir| {
             is_dir && every_entry(path, |_, name, is_dir| !is_dir && name.ends_with(".wine"))
         }),
+        Some("locks") => every_entry(path, |_, name, is_dir| !is_dir && name.ends_with(".lock")),
         _ => false,
     }
 }
@@ -213,7 +215,7 @@ fn every_entry(dir: &Path, ours: impl Fn(&Path, &str, bool) -> bool) -> bool {
         let Some(name) = name.to_str() else {
             return false;
         };
-        let name = [".part", ".lzshade-tmp"]
+        let name = [".part", ".lzshade-tmp", ".old"]
             .iter()
             .find_map(|suffix| name.strip_suffix(suffix))
             .unwrap_or(name);
@@ -389,20 +391,23 @@ mod tests {
             fs::write(path, "").unwrap();
         };
         write(&format!("bin/{}", platform::BINARY_NAME));
+        write(&format!("bin/{}.old", platform::BINARY_NAME));
         write("cache/ReShade64-6.7.3-Addon.dll");
         write("cache/d3dcompiler_47.dll");
         write("cache/gposingway-8.3.1.zip");
         write("cache/sweetfx-2.0.zip.part");
         write("cache/repos/fxshaders-0123456789abcdef0123456789abcdef01234567.zip");
         write("backups/ffxiv/d3dcompiler_47.dll.wine");
+        write("locks/ffxiv.lock");
         let ours = |name: &str| holds_only_lzshade_files(&dir.join(name));
-        assert!(ours("bin") && ours("cache") && ours("backups"));
+        assert!(ours("bin") && ours("cache") && ours("backups") && ours("locks"));
         assert!(ours("state.json") && ours("missing"));
 
         write("bin/my-tool");
         write("cache/browser/index");
         write("backups/photos.tar");
-        assert!(!ours("bin") && !ours("cache") && !ours("backups"));
+        write("locks/notes.txt");
+        assert!(!ours("bin") && !ours("cache") && !ours("backups") && !ours("locks"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

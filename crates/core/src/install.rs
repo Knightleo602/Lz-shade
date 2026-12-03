@@ -31,7 +31,7 @@ use crate::repos::{self, Repo};
 use crate::reshade::{self, Installed, SearchPaths};
 use crate::state::State;
 use crate::wine::DllKind;
-use crate::{addon, d3dcompiler, fsutil, ini};
+use crate::{addon, d3dcompiler, fsutil, ini, paths};
 
 /// Which ReShade version to install.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -103,6 +103,12 @@ pub struct Plan {
     pub reshade_pinned: bool,
     /// The latest version on reshade.me, when it was looked up.
     pub reshade_latest: Option<String>,
+    /// Why reshade.me couldn't be checked on an update. ReShade is left as it
+    /// is meanwhile.
+    pub reshade_error: Option<String>,
+    /// Set by [`Plan::defer_uncached`] when a ReShade update was held back for
+    /// background download, so `apply` leaves the recorded version alone.
+    pub reshade_deferred: bool,
     pub reshade: Action,
     /// The game file's shader packs, in its order.
     pub packs: Vec<PackPlan>,
@@ -214,6 +220,7 @@ impl Plan {
         if self.reshade.is_needed() && !reshade::is_cached(&self.reshade_version, bits) {
             // The old DLL stays until the new one can take its place.
             self.reshade = Action::Keep;
+            self.reshade_deferred = true;
             self.old_reshade_dll = None;
             deferred.push(format!("ReShade {}", self.reshade_version));
         }
@@ -244,6 +251,36 @@ pub struct ApplyOptions {
     /// running game is expected. ReShade hasn't read the shaders yet, and a
     /// replaced ReShade DLL is used from the next start.
     pub from_game: bool,
+}
+
+/// Holds an exclusive lock while a game's install or update is changing
+/// files, so two runs never collide in `.lzshade-staging` or `state.json`.
+#[derive(Debug)]
+pub struct UpdateLock(#[allow(dead_code)] fs::File);
+
+/// Acquires the per-game update lock without blocking. Returns `None` if
+/// another lzshade process is already updating `game_id`.
+pub fn try_lock(game_id: &str) -> Result<Option<UpdateLock>> {
+    try_lock_in(&paths::locks_dir()?, game_id)
+}
+
+fn try_lock_in(dir: &Path, game_id: &str) -> Result<Option<UpdateLock>> {
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join(format!("{game_id}.lock"));
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(UpdateLock(file))),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(err)) => {
+            Err(err).with_context(|| format!("locking {}", path.display()))
+        }
+    }
 }
 
 /// Works out what an install with `options` would change.
@@ -378,13 +415,25 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
         )
     });
 
-    let (reshade_version, reshade_pinned, reshade_latest) = match pinned {
+    let (reshade_version, reshade_pinned, reshade_latest, reshade_error) = match pinned {
         // A failed lookup here shouldn't stop the update.
-        Some(version) => (version, true, latest.and_then(Result::ok)),
-        None => {
-            let latest = latest.unwrap_or_else(reshade::fetch_latest_version)?;
-            (latest.clone(), false, Some(latest))
-        }
+        Some(version) => (version, true, latest.and_then(Result::ok), None),
+        None => match latest.unwrap_or_else(reshade::fetch_latest_version) {
+            Ok(latest) => (latest.clone(), false, Some(latest), None),
+            Err(err) if options.reshade == ReshadeChoice::AsBefore => {
+                let current = match &reshade_found {
+                    Installed::Reshade {
+                        version: Some(v), ..
+                    } => Some(v.clone()),
+                    _ => state.reshade_version.clone().filter(|_| installed_here),
+                };
+                let Some(current) = current else {
+                    return Err(err);
+                };
+                (current, false, None, Some(format!("{err:#}")))
+            }
+            Err(err) => return Err(err),
+        },
     };
 
     if reshade_pinned
@@ -398,16 +447,26 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
         ));
     }
 
-    let reshade = reshade_action(
-        &reshade_found,
-        &reshade_version,
-        bits,
-        installed_before && same_dll,
-        options.force,
-    );
-    let old_reshade_dll = match state.reshade_dll_name() {
-        Some(recorded) if installed_before => old_reshade_dll(&game_dir, recorded, reshade_dll)?,
-        _ => None,
+    let reshade = if reshade_error.is_some() {
+        Action::Keep
+    } else {
+        reshade_action(
+            &reshade_found,
+            &reshade_version,
+            bits,
+            installed_before && same_dll,
+            options.force,
+        )
+    };
+    let old_reshade_dll = if reshade_error.is_some() {
+        None
+    } else {
+        match state.reshade_dll_name() {
+            Some(recorded) if installed_before => {
+                old_reshade_dll(&game_dir, recorded, reshade_dll)?
+            }
+            _ => None,
+        }
     };
 
     let packs: Vec<PackPlan> = install
@@ -492,6 +551,8 @@ pub fn plan(install: &GameInstall, options: &Options, reporter: &dyn Reporter) -
         reshade_version,
         reshade_pinned,
         reshade_latest,
+        reshade_error,
+        reshade_deferred: false,
         reshade,
         packs,
         addon: addon::action(&game_dir, bits)?,
@@ -611,6 +672,23 @@ pub fn apply(
     options: &ApplyOptions,
     reporter: &dyn Reporter,
 ) -> Result<Summary> {
+    let Some(lock) = try_lock(&install.id)? else {
+        bail!(
+            "another lzshade update is already running for {}; wait for it to finish",
+            install.name
+        );
+    };
+    apply_locked(install, plan, options, &lock, reporter)
+}
+
+/// Like [`apply`], for callers that already hold the game's [`UpdateLock`].
+pub fn apply_locked(
+    install: &GameInstall,
+    plan: &Plan,
+    options: &ApplyOptions,
+    _lock: &UpdateLock,
+    reporter: &dyn Reporter,
+) -> Result<Summary> {
     if !plan.is_up_to_date() && !options.from_game && install.is_running() {
         bail!("{} is running; close it and try again", install.name);
     }
@@ -641,6 +719,10 @@ pub fn apply(
 
     let changing = !plan.is_up_to_date();
     if changing {
+        // Downloads can take minutes; make sure the game wasn't started meanwhile.
+        if !options.from_game && install.is_running() {
+            bail!("{} is running; close it and try again", install.name);
+        }
         hooks::run(install, Hook::BeforeUpdate, &[], reporter)?;
     }
 
@@ -662,6 +744,8 @@ pub fn apply(
     if plan.addon.is_needed() {
         reporter.step("Updating lzshade's ReShade add-on");
         addon::install(&game_dir, bits)?;
+    } else {
+        addon::cleanup_old(&game_dir);
     }
 
     // The shaders. Unpacked aside and swapped in, so being cut short
@@ -683,9 +767,6 @@ pub fn apply(
         state.save(&install.id)?;
         packs_installed.push((pack.pack.name.clone(), release.version.clone(), files));
     }
-    state
-        .packs
-        .retain(|name, _| plan.packs.iter().any(|pack| pack.pack.name == *name));
 
     let mut repos_installed = Vec::new();
     for (repo, commit, zip) in &repo_zips {
@@ -698,9 +779,6 @@ pub fn apply(
     if changing {
         reshade::add_search_paths(&game_dir, &wanted_search_paths(install, plan.renderer.api))?;
     }
-    state
-        .repos
-        .retain(|name, _| plan.repos.iter().any(|repo| repo.repo.name == *name));
 
     // Settings from the game's file, now that ReShade.ini exists.
     let mut ini_settings = Vec::new();
@@ -755,22 +833,13 @@ pub fn apply(
         d3dcompiler::Outcome::AlreadyNative
     };
 
-    state.game_dir = Some(game_dir);
-    // The API and bitness are recorded with ReShade's DLL once it's in
-    // place under the plan's name. A download held back for the next start
-    // leaves the earlier DLL, and so the earlier record.
-    let in_place =
-        plan.reshade_changes() || matches!(plan.reshade_found, Installed::Reshade { .. });
-    if in_place || state.reshade_version.is_none() {
-        state.reshade_dll = Some(plan.reshade_dll.to_owned());
-        state.bits = Some(bits);
-    }
-    state.reshade_version = Some(plan.reshade_version.clone());
-    state.reshade_pinned = plan.reshade_pinned;
-    // From inside the game, the prefix could be one lzshade never set up.
-    if state.prefix.is_none() && !options.from_game {
-        state.prefix = install.prefix.clone();
-    }
+    finalize_state(
+        &mut state,
+        plan,
+        game_dir,
+        install.prefix.as_deref(),
+        options.from_game,
+    );
     state.save(&install.id)?;
 
     let backup = backup.finish()?;
@@ -788,6 +857,46 @@ pub fn apply(
         ini_settings,
         changes,
     })
+}
+
+/// Updates the recorded state at the end of [`apply_locked`].
+///
+/// Leaves a deferred or unchecked ReShade's recorded version (and pin) alone,
+/// and skips pruning `state.packs` when any pack file couldn't be read, so a
+/// broken pack YAML doesn't erase that pack's installed version.
+fn finalize_state(
+    state: &mut State,
+    plan: &Plan,
+    game_dir: PathBuf,
+    prefix: Option<&Path>,
+    from_game: bool,
+) {
+    if plan.pack_errors.is_empty() {
+        state
+            .packs
+            .retain(|name, _| plan.packs.iter().any(|pack| pack.pack.name == *name));
+    }
+    state
+        .repos
+        .retain(|name, _| plan.repos.iter().any(|repo| repo.repo.name == *name));
+    state.game_dir = Some(game_dir);
+    // The API and bitness are recorded with ReShade's DLL once it's in
+    // place under the plan's name. A download held back for the next start
+    // leaves the earlier DLL, and so the earlier record.
+    let in_place =
+        plan.reshade_changes() || matches!(plan.reshade_found, Installed::Reshade { .. });
+    if in_place || state.reshade_version.is_none() {
+        state.reshade_dll = Some(plan.reshade_dll.to_owned());
+        state.bits = Some(plan.renderer.bits);
+    }
+    if !plan.reshade_deferred && plan.reshade_error.is_none() {
+        state.reshade_version = Some(plan.reshade_version.clone());
+        state.reshade_pinned = plan.reshade_pinned;
+    }
+    // From inside the game, the prefix could be one lzshade never set up.
+    if state.prefix.is_none() && !from_game {
+        state.prefix = prefix.map(Path::to_path_buf);
+    }
 }
 
 /// The search paths ReShade needs for the game's repos and packs, for a
@@ -1072,5 +1181,116 @@ mod tests {
             pinned_version(&ReshadeChoice::Pin("6.6.2".into()), &unpinned, true).as_deref(),
             Some("6.6.2")
         );
+    }
+
+    fn sample_plan(version: &str, pinned: bool, action: Action) -> Plan {
+        use crate::renderer::Origin;
+        Plan {
+            renderer: Renderer {
+                api: GraphicsApi::Dxgi,
+                api_from: Origin::File,
+                bits: B64,
+                bits_from: Origin::File,
+                exe_api: None,
+                exe_bits: None,
+            },
+            manages_d3dcompiler: false,
+            d3dcompiler: Action::Keep,
+            reshade_dll: "dxgi.dll",
+            reshade_found: reshade("6.8.0"),
+            old_reshade_dll: None,
+            wine_override: None,
+            steam: false,
+            reshade_version: version.into(),
+            reshade_pinned: pinned,
+            reshade_latest: Some(version.into()),
+            reshade_error: None,
+            reshade_deferred: false,
+            reshade: action,
+            packs: Vec::new(),
+            addon: Action::Keep,
+            other_prefix: false,
+            repos: Vec::new(),
+            search_paths: SearchPaths::default(),
+            reshade_ini: Vec::new(),
+            notes: Vec::new(),
+            pack_errors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn deferred_reshade_keeps_recorded_version_and_pin() {
+        let mut state = State {
+            game_dir: Some("/game".into()),
+            reshade_version: Some("6.8.0".into()),
+            reshade_pinned: true,
+            ..State::default()
+        };
+        let mut plan = sample_plan(
+            "99.99.99",
+            false,
+            Action::Change {
+                from: Some("6.8.0".into()),
+            },
+        );
+        let deferred = plan.defer_uncached();
+        assert_eq!(deferred, ["ReShade 99.99.99"]);
+        assert!(plan.reshade_deferred);
+        assert_eq!(plan.reshade, Action::Keep);
+
+        finalize_state(&mut state, &plan, "/game".into(), None, true);
+        assert_eq!(state.reshade_version.as_deref(), Some("6.8.0"));
+        assert!(state.reshade_pinned);
+    }
+
+    #[test]
+    fn unchecked_reshade_keeps_recorded_version() {
+        let mut state = State {
+            game_dir: Some("/game".into()),
+            reshade_version: Some("6.8.0".into()),
+            reshade_pinned: false,
+            ..State::default()
+        };
+        let mut plan = sample_plan("6.8.0", false, Action::Keep);
+        plan.reshade_error = Some("connection refused".into());
+        finalize_state(&mut state, &plan, "/game".into(), None, false);
+        assert_eq!(state.reshade_version.as_deref(), Some("6.8.0"));
+        assert!(!state.reshade_pinned);
+    }
+
+    #[test]
+    fn broken_pack_file_keeps_its_record() {
+        let mut state = State {
+            game_dir: Some("/game".into()),
+            reshade_version: Some("6.8.0".into()),
+            ..State::default()
+        };
+        state.packs.insert("gposingway".into(), "8.3.1".into());
+
+        let mut plan = sample_plan("6.8.0", false, Action::Keep);
+        plan.pack_errors.push("gposingway.yaml: bad yaml".into());
+        finalize_state(&mut state, &plan, "/game".into(), None, false);
+        assert_eq!(
+            state.packs.get("gposingway").map(String::as_str),
+            Some("8.3.1")
+        );
+
+        // Once there are no broken pack files, removed packs are pruned.
+        plan.pack_errors.clear();
+        finalize_state(&mut state, &plan, "/game".into(), None, false);
+        assert!(state.packs.is_empty());
+    }
+
+    #[test]
+    fn per_game_lock_blocks_second_holder() {
+        let dir = std::env::temp_dir().join(format!("lzshade-test-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let first = try_lock_in(&dir, "ffxiv").unwrap();
+        assert!(first.is_some());
+        assert!(try_lock_in(&dir, "ffxiv").unwrap().is_none());
+        assert!(try_lock_in(&dir, "relink").unwrap().is_some());
+        drop(first);
+        assert!(try_lock_in(&dir, "ffxiv").unwrap().is_some());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

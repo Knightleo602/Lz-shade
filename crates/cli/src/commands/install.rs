@@ -64,17 +64,21 @@ pub fn print_plan(plan: &Plan) {
     let reshade = describe_reshade(plan);
     row(
         "ReShade",
-        &match (
-            &plan.reshade,
-            plan.reshade_pinned,
-            plan.reshade_latest.as_deref(),
-        ) {
-            (_, false, _) => reshade,
-            (Action::Keep, true, Some(latest)) if latest != version => format!(
-                "{reshade}, pinned (the latest is {latest}; `lzshade install` switches to it)"
-            ),
-            (Action::Keep, true, _) => format!("{reshade}, pinned"),
-            (_, true, _) => format!("{reshade} (pinned)"),
+        &if let Some(error) = &plan.reshade_error {
+            format!("couldn't check, left as it is: {error}")
+        } else {
+            match (
+                &plan.reshade,
+                plan.reshade_pinned,
+                plan.reshade_latest.as_deref(),
+            ) {
+                (_, false, _) => reshade,
+                (Action::Keep, true, Some(latest)) if latest != version => format!(
+                    "{reshade}, pinned (the latest is {latest}; `lzshade install` switches to it)"
+                ),
+                (Action::Keep, true, _) => format!("{reshade}, pinned"),
+                (_, true, _) => format!("{reshade} (pinned)"),
+            }
         },
     );
     if plan.reshade == Action::Install && plan.reshade_found == Installed::Other {

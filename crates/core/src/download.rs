@@ -91,17 +91,30 @@ pub fn download_file(url: &str, dest: &Path, reporter: &dyn Reporter) -> Result<
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     let part = part_path(dest);
-    let mut out = BufWriter::new(
-        File::create(&part).with_context(|| format!("creating {}", part.display()))?,
-    );
-    let mut reader = response.body_mut().as_reader();
+    let result =
+        write_part(url, &part, response.body_mut().as_reader(), total, reporter).and_then(|()| {
+            fs::rename(&part, dest).with_context(|| format!("renaming {}", part.display()))
+        });
+    reporter.progress_done();
+    if result.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    result
+}
+
+fn write_part(
+    url: &str,
+    part: &Path,
+    mut reader: impl Read,
+    total: Option<u64>,
+    reporter: &dyn Reporter,
+) -> Result<()> {
+    let mut out =
+        BufWriter::new(File::create(part).with_context(|| format!("creating {}", part.display()))?);
     let mut buf = vec![0; 256 * 1024];
     let mut done = 0;
     loop {
         if reporter.cancelled() {
-            drop(out);
-            let _ = fs::remove_file(&part);
-            reporter.progress_done();
             bail!("cancelled");
         }
         let n = match reader.read(&mut buf) {
@@ -119,9 +132,6 @@ pub fn download_file(url: &str, dest: &Path, reporter: &dyn Reporter) -> Result<
         .map_err(|err| err.into_error())
         .and_then(|file| file.sync_all())
         .with_context(|| format!("writing {}", part.display()))?;
-    reporter.progress_done();
-
-    fs::rename(&part, dest).with_context(|| format!("renaming {}", part.display()))?;
     Ok(())
 }
 
