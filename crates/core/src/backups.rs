@@ -76,11 +76,11 @@ impl Backup {
                 continue;
             }
             let to = self.folder()?.join(name);
-            fs::rename(&from, &to).with_context(|| format!("moving {name} into a backup"))?;
             if !self.manifest.whole.iter().any(|entry| entry == name) {
                 self.manifest.whole.push((*name).to_owned());
+                self.save()?;
             }
-            self.save()?;
+            fs::rename(&from, &to).with_context(|| format!("moving {name} into a backup"))?;
         }
         Ok(())
     }
@@ -98,15 +98,19 @@ impl Backup {
         };
         let from = self.game_dir.join(relative);
         let to = self.folder()?.join(relative);
+        // Write the manifest before moving files so a crash never leaves a
+        // partial folder without backup.json (which Entry::read would treat
+        // as replacing the game folder's copy whole).
+        if !self.manifest.merged.contains(&top) {
+            self.manifest.merged.push(top);
+            self.save()?;
+        }
         if let Some(dir) = to.parent() {
             fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         fs::rename(&from, &to)
             .with_context(|| format!("moving {} into a backup", relative.display()))?;
-        if !self.manifest.merged.contains(&top) {
-            self.manifest.merged.push(top);
-        }
-        self.save()
+        Ok(())
     }
 
     /// Finishes the backup, deleting all but the newest few. Returns its

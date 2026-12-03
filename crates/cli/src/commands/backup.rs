@@ -3,6 +3,7 @@
 use anyhow::{Result, bail};
 use lzshade_core::backups;
 use lzshade_core::game::{self, Overrides};
+use lzshade_core::state::State;
 
 use crate::cli::BackupCommand;
 use crate::output::{command_for, confirm, megabytes, row};
@@ -66,10 +67,17 @@ pub fn run(overrides: &Overrides, command: BackupCommand) -> Result<()> {
                     command_for(&install.id, "backup restore")
                 );
             }
-            println!(
-                "`{}` brings ReShade and the shaders back up to date.",
-                command_for(&install.id, "update")
-            );
+            if State::load(&install.id)?.game_dir.is_some() {
+                println!(
+                    "`{}` brings ReShade and the shaders back up to date.",
+                    command_for(&install.id, "update")
+                );
+            } else {
+                println!(
+                    "`{}` records the install again and brings ReShade and the shaders up to date.",
+                    command_for(&install.id, "install")
+                );
+            }
         }
         BackupCommand::Clear { yes } => {
             let entries = backups::list(game_dir)?;

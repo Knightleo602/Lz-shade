@@ -285,13 +285,20 @@ pub fn extract(zip: &Path, game_dir: &Path, name: &str, reporter: &dyn Reporter)
         reporter,
     )?;
 
-    remove_files(game_dir, name)?;
-    for dir in dirs(name) {
+    for (tag, dir) in [
+        ("replaced-shaders", shaders_dir(name)),
+        ("replaced-compute", compute_shaders_dir(name)),
+        ("replaced-textures", textures_dir(name)),
+    ] {
         let from = staging.join(&dir);
+        let to = game_dir.join(&dir);
+        if to.symlink_metadata().is_ok() {
+            fs::rename(&to, staging.join(tag))
+                .with_context(|| format!("moving {name}'s old files out of the way"))?;
+        }
         if from.symlink_metadata().is_err() {
             continue;
         }
-        let to = game_dir.join(&dir);
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }

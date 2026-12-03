@@ -72,6 +72,12 @@ pub fn download_lock() -> Result<PathBuf> {
     Ok(data_dir()?.join("download.lock"))
 }
 
+/// Per-game update locks, so two updates of the same game never collide in
+/// its staging folder or `state.json`.
+pub fn locks_dir() -> Result<PathBuf> {
+    Ok(data_dir()?.join("locks"))
+}
+
 /// Names lzshade creates in [`data_dir`], so `uninstall --purge` deletes
 /// those and never anything else that happens to share the folder. (The
 /// download lock is left to the end, since the purge holds it.)
@@ -79,6 +85,7 @@ pub const DATA_ENTRIES: &[&str] = &[
     "cache",
     "backups",
     "bin",
+    "locks",
     "state.json",
     "state.json.tmp",
     "state.json.lzshade-tmp",
