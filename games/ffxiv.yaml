@@ -48,7 +48,8 @@ linux:
         for dir in \
             "$HOME/.xlcore" \
             "$HOME/.var/app/dev.goats.xivlauncher/data/xlcore" \
-            "$HOME/.var/app/com.valvesoftware.Steam/.xlcore"; do
+            "$HOME/.var/app/com.valvesoftware.Steam/.xlcore" \
+            "$HOME/snap/steam/common/.xlcore"; do
           [ -f "$dir/launcher.ini" ] || continue
           game_path=$(tr -d '\r' < "$dir/launcher.ini" |
             sed -n 's/^[[:space:]]*GamePath[[:space:]]*=[[:space:]]*//p' | sed 's/[[:space:]]*$//' | head -n 1)
@@ -72,12 +73,13 @@ linux:
     - steam: 312060
     - script: |
         check_prefix() {
-          [ -d "$1/drive_c" ] || return 1
+          cpfx=${1%/}
+          [ -d "$cpfx/drive_c" ] || return 1
           for sub in \
               "drive_c/Program Files (x86)/SquareEnix/FINAL FANTASY XIV - A Realm Reborn" \
               "drive_c/Program Files/SquareEnix/FINAL FANTASY XIV - A Realm Reborn"; do
-            if [ -f "$1/$sub/game/ffxiv_dx11.exe" ]; then
-              printf 'install_dir=%s\nprefix=%s\n' "$1/$sub" "$1"
+            if [ -f "$cpfx/$sub/game/ffxiv_dx11.exe" ]; then
+              printf 'install_dir=%s\nprefix=%s\n' "$cpfx/$sub" "$cpfx"
               exit 0
             fi
           done
@@ -145,13 +147,14 @@ windows:
   # Tried in order until one finds the game: XIVLauncher, Steam (full game or
   # Free Trial, across all Steam libraries), then the official standalone
   # installer (registry or default Program Files folders). If the game is
-  # somewhere else, replace `locate:` with
+  # somewhere else, replace the list under `locate:` with
   # `install_dir: <the folder holding "game" and "boot">`.
   locate:
     - script: |
+        [Console]::OutputEncoding = [Text.Encoding]::UTF8
         $config = Join-Path $env:APPDATA 'XIVLauncher\launcherConfigV3.json'
-        if (Test-Path -LiteralPath $config) {
-          $path = (Get-Content -Raw -LiteralPath $config | ConvertFrom-Json).GamePath
+        if (Test-Path -LiteralPath $config -PathType Leaf) {
+          $path = (Get-Content -Raw -LiteralPath $config -Encoding UTF8 | ConvertFrom-Json).GamePath
           if ($path) { "install_dir=$path"; exit 0 }
         }
         [Console]::Error.WriteLine('no XIVLauncher config')
@@ -159,6 +162,7 @@ windows:
     - steam: 39210
     - steam: 312060
     - script: |
+        [Console]::OutputEncoding = [Text.Encoding]::UTF8
         $candidates = @()
         $roots = @(
           'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
@@ -167,17 +171,18 @@ windows:
         )
         foreach ($entry in (Get-ItemProperty $roots -ErrorAction SilentlyContinue |
             Where-Object { $_.DisplayName -like 'FINAL FANTASY XIV*' })) {
-          $loc = if ($entry.InstallLocation) { "$($entry.InstallLocation)".Trim() }
+          $loc = if ($entry.InstallLocation) { "$($entry.InstallLocation)".Trim(' "') }
           if ($loc) {
             $candidates += $loc
-            $candidates += (Join-Path $loc 'FINAL FANTASY XIV - A Realm Reborn')
+            $sub = Join-Path $loc 'FINAL FANTASY XIV - A Realm Reborn' -ErrorAction SilentlyContinue
+            if ($sub) { $candidates += $sub }
           }
           if ($entry.DisplayIcon) {
-            $icon = ($entry.DisplayIcon -split ',')[0].Trim(' "')
-            $parent = if ($icon) { Split-Path $icon -Parent -ErrorAction SilentlyContinue }
+            $icon = ("$($entry.DisplayIcon)" -replace ',\s*-?\d+\s*$', '').Trim(' "')
+            $parent = if ($icon) { Split-Path -LiteralPath $icon -Parent -ErrorAction SilentlyContinue }
             if ($parent) {
               $candidates += $parent
-              $grandparent = Split-Path $parent -Parent -ErrorAction SilentlyContinue
+              $grandparent = Split-Path -LiteralPath $parent -Parent -ErrorAction SilentlyContinue
               if ($grandparent) { $candidates += $grandparent }
             }
           }
@@ -189,9 +194,10 @@ windows:
         }
         foreach ($dir in $candidates) {
           if (-not $dir) { continue }
-          $dir = $dir.Trim()
+          $dir = $dir.Trim(' "')
           if ($dir -notmatch '^[A-Za-z]:\\$') { $dir = $dir.TrimEnd('\', '/') }
-          if ($dir -and (Test-Path -LiteralPath (Join-Path $dir 'game\ffxiv_dx11.exe'))) {
+          $exe = if ($dir) { Join-Path $dir 'game\ffxiv_dx11.exe' -ErrorAction SilentlyContinue }
+          if ($exe -and (Test-Path -LiteralPath $exe -PathType Leaf -ErrorAction SilentlyContinue)) {
             "install_dir=$dir"
             exit 0
           }

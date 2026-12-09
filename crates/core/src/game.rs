@@ -479,9 +479,51 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn tries_locate_steps_in_order_and_prefers_an_existing_exe() {
         let root = std::env::temp_dir().join(format!("lzshade-test-locate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let second = root.join("second");
+        fs::create_dir_all(second.join("game")).unwrap();
+        fs::write(second.join("game/g.exe"), "").unwrap();
+
+        // First step returns a stale path (exe missing), so the later step with
+        // an existing exe wins.
+        let stale = root.join("stale");
+        let yaml = format!(
+            "name: G\nexe: game/g.exe\nlocate:\n  - install_dir: {}\n    prefix: /pfx-stale\n  - install_dir: {}\n    prefix: /pfx2\n",
+            crate::games::yaml_str(&stale.to_string_lossy()),
+            crate::games::yaml_str(&second.to_string_lossy()),
+        );
+        let install = detect_game(&config(&yaml), &Overrides::default()).unwrap();
+        assert_eq!(install.source, Source::Config);
+        assert_eq!(install.game_dir, second.join("game"));
+        if platform::GAMES_RUN_IN_WINE {
+            assert_eq!(install.prefix.as_deref(), Some(Path::new("/pfx2")));
+        } else {
+            assert_eq!(install.prefix, None);
+        }
+
+        // When no step has an existing exe (unmounted drive), the first found wins.
+        let other_missing = root.join("other-missing");
+        let yaml = format!(
+            "name: G\nexe: game/g.exe\nlocate:\n  - install_dir: {}\n    prefix: /pfx-unmounted\n  - install_dir: {}\n    prefix: /pfx-other\n",
+            crate::games::yaml_str(&stale.to_string_lossy()),
+            crate::games::yaml_str(&other_missing.to_string_lossy()),
+        );
+        let install = detect_game(&config(&yaml), &Overrides::default()).unwrap();
+        assert_eq!(install.game_dir, stale.join("game"));
+        if platform::GAMES_RUN_IN_WINE {
+            assert_eq!(install.prefix.as_deref(), Some(Path::new("/pfx-unmounted")));
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn multi_step_scripts_handle_failures_and_prefix_requirements() {
+        let root =
+            std::env::temp_dir().join(format!("lzshade-test-locate-unix-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let second = root.join("second");
         fs::create_dir_all(second.join("game")).unwrap();
@@ -497,26 +539,40 @@ mod tests {
         assert_eq!(install.game_dir, second.join("game"));
         assert_eq!(install.prefix.as_deref(), Some(Path::new("/pfx2")));
 
-        // First step returns a stale path (exe missing), so the later step with
-        // an existing exe wins.
-        let stale = root.join("stale");
-        let yaml = format!(
-            "name: G\nexe: game/g.exe\nlocate:\n  - install_dir: {}\n    prefix: /pfx-stale\n  - install_dir: {}\n    prefix: /pfx2\n",
-            stale.display(),
+        // A script that omits `prefix=` fails when Linux needs one and falls
+        // through to the next step; supplying `--prefix` or step `prefix:` lets
+        // it succeed.
+        let missing_pfx = config(&format!(
+            "name: G\nexe: game/g.exe\nlocate:\n  - script: echo install_dir={}\n  - install_dir: {}\n    prefix: /pfx2\n",
+            second.display(),
             second.display()
-        );
-        let install = detect_game(&config(&yaml), &Overrides::default()).unwrap();
-        assert_eq!(install.game_dir, second.join("game"));
+        ));
+        let install = detect_game(&missing_pfx, &Overrides::default()).unwrap();
+        assert_eq!(install.source, Source::Config);
         assert_eq!(install.prefix.as_deref(), Some(Path::new("/pfx2")));
 
-        // When no step has an existing exe (unmounted drive), the first found wins.
-        let yaml = format!(
-            "name: G\nexe: game/g.exe\nlocate:\n  - install_dir: {}\n    prefix: /pfx-unmounted\n  - script: echo none >&2; exit 1\n",
-            stale.display()
+        let with_cli_prefix = detect_game(
+            &missing_pfx,
+            &Overrides {
+                prefix: Some("/cli-pfx".into()),
+                ..Overrides::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(with_cli_prefix.source, Source::Script);
+        assert_eq!(
+            with_cli_prefix.prefix.as_deref(),
+            Some(Path::new("/cli-pfx"))
         );
-        let install = detect_game(&config(&yaml), &Overrides::default()).unwrap();
-        assert_eq!(install.game_dir, stale.join("game"));
-        assert_eq!(install.prefix.as_deref(), Some(Path::new("/pfx-unmounted")));
+
+        let with_step_prefix = config(&format!(
+            "name: G\nexe: game/g.exe\nlocate:\n  - script: echo install_dir={}\n    prefix: /step-pfx\n  - install_dir: {}\n    prefix: /pfx2\n",
+            second.display(),
+            second.display()
+        ));
+        let install = detect_game(&with_step_prefix, &Overrides::default()).unwrap();
+        assert_eq!(install.source, Source::Script);
+        assert_eq!(install.prefix.as_deref(), Some(Path::new("/step-pfx")));
 
         // When every step fails, all reasons appear in the error.
         let failing = config(
@@ -547,7 +603,7 @@ mod tests {
         let xl_script = ffxiv.locate.steps[0].script.as_deref().unwrap();
         let standalone_script = ffxiv.locate.steps[3].script.as_deref().unwrap();
 
-        let run = |script: &str, home: &Path, wineprefix: Option<&Path>| {
+        let run = |script: &str, home: &Path, wineprefix: Option<&str>| {
             let mut cmd = Command::new("sh");
             cmd.args(["-c", script])
                 .env("HOME", home)
@@ -602,18 +658,47 @@ mod tests {
         assert_eq!(dir.as_deref(), Some(flatpak.join("ffxiv").as_path()));
         assert_eq!(pfx.as_deref(), Some(flatpak.join("wineprefix").as_path()));
 
-        // 3. Steam Flatpak XLM (.var/app/com.valvesoftware.Steam/.xlcore).
-        let home = base.join("xl-steam-flatpak");
-        let xlm = home.join(".var/app/com.valvesoftware.Steam/.xlcore");
-        make_exe(&xlm.join("ffxiv"));
-        fs::create_dir_all(&xlm).unwrap();
-        fs::write(xlm.join("launcher.ini"), "").unwrap();
+        // 3. Unmounted XIVLauncher GamePath still returns its configured path as fallback.
+        let home = base.join("xl-unmounted");
+        fs::create_dir_all(home.join(".xlcore")).unwrap();
+        fs::write(
+            home.join(".xlcore/launcher.ini"),
+            "GamePath=/mnt/unmounted/ffxiv\n",
+        )
+        .unwrap();
         let (ok, (dir, pfx)) = run(xl_script, &home, None);
         assert!(ok);
-        assert_eq!(dir.as_deref(), Some(xlm.join("ffxiv").as_path()));
-        assert_eq!(pfx.as_deref(), Some(xlm.join("wineprefix").as_path()));
+        assert_eq!(dir.as_deref(), Some(Path::new("/mnt/unmounted/ffxiv")));
+        assert_eq!(
+            pfx.as_deref(),
+            Some(home.join(".xlcore/wineprefix").as_path())
+        );
 
-        // 4. Lutris YAML with custom install folder and ~/ prefix.
+        // 4. Steam Flatpak and Snap XLM folders.
+        for (case, rel_xlm) in [
+            (
+                "xl-steam-flatpak",
+                ".var/app/com.valvesoftware.Steam/.xlcore",
+            ),
+            ("xl-steam-snap", "snap/steam/common/.xlcore"),
+        ] {
+            let home = base.join(case);
+            let xlm = home.join(rel_xlm);
+            make_exe(&xlm.join("ffxiv"));
+            fs::create_dir_all(&xlm).unwrap();
+            fs::write(xlm.join("launcher.ini"), "").unwrap();
+            let (ok, (dir, pfx)) = run(xl_script, &home, None);
+            assert!(ok, "{case}");
+            assert_eq!(dir.as_deref(), Some(xlm.join("ffxiv").as_path()), "{case}");
+            assert_eq!(
+                pfx.as_deref(),
+                Some(xlm.join("wineprefix").as_path()),
+                "{case}"
+            );
+        }
+
+        // 5. Lutris YAML: custom absolute path, relative drive_c exe, and
+        //    check_prefix fallback when exe doesn't point at boot/game.
         let home = base.join("lutris-yml");
         let lutris_pfx = home.join("custom-pfx");
         let lutris_game = home.join("custom-ffxiv");
@@ -632,7 +717,45 @@ mod tests {
         assert_eq!(dir.as_deref(), Some(lutris_game.as_path()));
         assert_eq!(pfx.as_deref(), Some(lutris_pfx.as_path()));
 
-        // 5. Official standalone in ~/.wine, Bottles, Heroic Proton, non-Steam Proton, and WINEPREFIX.
+        let home = base.join("lutris-relative");
+        let lutris_pfx = home.join("rel-pfx");
+        let lutris_game = lutris_pfx.join("drive_c/Custom/FFXIV");
+        make_exe(&lutris_game);
+        fs::create_dir_all(home.join(".config/lutris/games")).unwrap();
+        fs::write(
+            home.join(".config/lutris/games/ffxiv-rel.yml"),
+            format!(
+                "game:\n  exe: drive_c/Custom/FFXIV/boot/ffxivboot.exe\n  prefix: {}\n",
+                lutris_pfx.display()
+            ),
+        )
+        .unwrap();
+        let (ok, (dir, pfx)) = run(standalone_script, &home, None);
+        assert!(ok);
+        assert_eq!(dir.as_deref(), Some(lutris_game.as_path()));
+        assert_eq!(pfx.as_deref(), Some(lutris_pfx.as_path()));
+
+        let home = base.join("lutris-fallback");
+        let lutris_pfx = home.join("fb-pfx");
+        let lutris_game = lutris_pfx
+            .join("drive_c/Program Files (x86)/SquareEnix/FINAL FANTASY XIV - A Realm Reborn");
+        make_exe(&lutris_game);
+        fs::create_dir_all(home.join(".config/lutris/games")).unwrap();
+        fs::write(
+            home.join(".config/lutris/games/ffxiv-fb.yml"),
+            format!(
+                "game:\n  exe: /nonexistent/ffxivboot.exe\n  prefix: {}\n",
+                lutris_pfx.display()
+            ),
+        )
+        .unwrap();
+        let (ok, (dir, pfx)) = run(standalone_script, &home, None);
+        assert!(ok);
+        assert_eq!(dir.as_deref(), Some(lutris_game.as_path()));
+        assert_eq!(pfx.as_deref(), Some(lutris_pfx.as_path()));
+
+        // 6. Official standalone in ~/.wine, WINEPREFIX (with trailing slash),
+        //    ~/Games, Bottles, Heroic Proton, and non-Steam Proton.
         for (case, rel_pfx, use_env) in [
             ("wine-default", ".wine", false),
             ("wine-env", "env-pfx", true),
@@ -659,21 +782,174 @@ mod tests {
             let game_root = pfx_dir
                 .join("drive_c/Program Files (x86)/SquareEnix/FINAL FANTASY XIV - A Realm Reborn");
             make_exe(&game_root);
-            let (ok, (dir, pfx)) = run(
-                standalone_script,
-                &home,
-                use_env.then_some(pfx_dir.as_path()),
-            );
+            let env_val = use_env.then(|| format!("{}/", pfx_dir.display()));
+            let (ok, (dir, pfx)) = run(standalone_script, &home, env_val.as_deref());
             assert!(ok, "{case} should find standalone install");
             assert_eq!(dir.as_deref(), Some(game_root.as_path()), "{case}");
             assert_eq!(pfx.as_deref(), Some(pfx_dir.as_path()), "{case}");
         }
 
-        // 6. Empty home fails both scripts cleanly.
+        // 7. Empty home fails both scripts cleanly.
         let empty = base.join("empty");
         fs::create_dir_all(&empty).unwrap();
         assert!(!run(xl_script, &empty, None).0);
         assert!(!run(standalone_script, &empty, None).0);
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn ffxiv_windows_locate_scripts_find_xivlauncher_and_standalone_installs() {
+        use std::process::Command;
+
+        let ffxiv = GameConfig::parse_for(
+            platform::Os::Windows,
+            "ffxiv",
+            Path::new("ffxiv.yaml"),
+            crate::games::template("ffxiv").unwrap(),
+        )
+        .unwrap();
+        let xl_script = ffxiv.locate.steps[0].script.as_deref().unwrap();
+        let standalone_script = ffxiv.locate.steps[3].script.as_deref().unwrap();
+
+        let make_exe = |install_dir: &Path| {
+            fs::create_dir_all(install_dir.join("game")).unwrap();
+            fs::write(install_dir.join("game\\ffxiv_dx11.exe"), "").unwrap();
+        };
+
+        let run_ps = |script: &str, envs: &[(&str, &str)]| {
+            let (program, args) = platform::SHELL.split_first().unwrap();
+            let mut cmd = Command::new(program);
+            cmd.args(args).arg(script);
+            for (k, v) in envs {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().unwrap();
+            (
+                out.status.success(),
+                parse_located(&String::from_utf8_lossy(&out.stdout)),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "lzshade-test-ffxiv-win-scripts-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. XIVLauncher launcherConfigV3.json with non-ASCII UTF-8 path.
+        let appdata = base.join("appdata");
+        let xl_game = base.join("Café\\FFXIV");
+        make_exe(&xl_game);
+        fs::create_dir_all(appdata.join("XIVLauncher")).unwrap();
+        let cfg_json = serde_json::json!({ "GamePath": xl_game.to_string_lossy() });
+        fs::write(
+            appdata.join("XIVLauncher\\launcherConfigV3.json"),
+            cfg_json.to_string(),
+        )
+        .unwrap();
+        let (ok, (dir, _), err) = run_ps(xl_script, &[("APPDATA", &appdata.to_string_lossy())]);
+        assert!(ok, "{err}");
+        assert_eq!(dir.as_deref(), Some(xl_game.as_path()));
+
+        // Mock Get-ItemProperty to feed controlled Uninstall entries from JSON.
+        const REG_MOCK: &str = "\
+function Get-ItemProperty {
+  [CmdletBinding()]
+  param([Parameter(Position = 0)][string[]]$Path)
+  if ($env:LZSHADE_TEST_REG_JSON -and (Test-Path -LiteralPath $env:LZSHADE_TEST_REG_JSON)) {
+    Get-Content -Raw -LiteralPath $env:LZSHADE_TEST_REG_JSON -Encoding UTF8 | ConvertFrom-Json
+  }
+}
+";
+        let mocked_standalone = format!("{REG_MOCK}{standalone_script}");
+        let empty_pf = base.join("empty-pf");
+        fs::create_dir_all(&empty_pf).unwrap();
+
+        // 2. Quoted InstallLocation pointing at parent SquareEnix folder (with non-ASCII).
+        let sqex_parent = base.join("Café\\SquareEnix");
+        let reg_game = sqex_parent.join("FINAL FANTASY XIV - A Realm Reborn");
+        make_exe(&reg_game);
+        let reg_file = base.join("reg-quoted.json");
+        fs::write(
+            &reg_file,
+            serde_json::json!([{
+                "DisplayName": "FINAL FANTASY XIV ONLINE",
+                "InstallLocation": format!("\"{}\"", sqex_parent.display()),
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let (ok, (dir, _), err) = run_ps(
+            &mocked_standalone,
+            &[
+                ("ProgramFiles(x86)", &empty_pf.to_string_lossy()),
+                ("ProgramFiles", &empty_pf.to_string_lossy()),
+                ("LZSHADE_TEST_REG_JSON", &reg_file.to_string_lossy()),
+            ],
+        );
+        assert!(ok, "{err}");
+        assert_eq!(dir.as_deref(), Some(reg_game.as_path()));
+
+        // 3. DisplayIcon with comma in parent folder and trailing ,0 icon index.
+        let comma_game = base.join("MMO, RPG\\FFXIV");
+        make_exe(&comma_game);
+        let reg_file = base.join("reg-icon.json");
+        fs::write(
+            &reg_file,
+            serde_json::json!([{
+                "DisplayName": "FINAL FANTASY XIV - A Realm Reborn",
+                "DisplayIcon": format!("\"{}\\boot\\ffxivboot.exe\",0", comma_game.display()),
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let (ok, (dir, _), err) = run_ps(
+            &mocked_standalone,
+            &[
+                ("ProgramFiles(x86)", &empty_pf.to_string_lossy()),
+                ("ProgramFiles", &empty_pf.to_string_lossy()),
+                ("LZSHADE_TEST_REG_JSON", &reg_file.to_string_lossy()),
+            ],
+        );
+        assert!(ok, "{err}");
+        assert_eq!(dir.as_deref(), Some(comma_game.as_path()));
+
+        // 4. Default ProgramFiles(x86) fallback when registry has no match.
+        let pf86 = base.join("pf86");
+        let pf_game = pf86.join("SquareEnix\\FINAL FANTASY XIV - A Realm Reborn");
+        make_exe(&pf_game);
+        let reg_file = base.join("reg-empty.json");
+        fs::write(&reg_file, "[]").unwrap();
+        let (ok, (dir, _), err) = run_ps(
+            &mocked_standalone,
+            &[
+                ("ProgramFiles(x86)", &pf86.to_string_lossy()),
+                ("ProgramFiles", &empty_pf.to_string_lossy()),
+                ("LZSHADE_TEST_REG_JSON", &reg_file.to_string_lossy()),
+            ],
+        );
+        assert!(ok, "{err}");
+        assert_eq!(dir.as_deref(), Some(pf_game.as_path()));
+
+        // 5. Empty environment fails both scripts cleanly without stray errors.
+        let (ok, _, _) = run_ps(xl_script, &[("APPDATA", &empty_pf.to_string_lossy())]);
+        assert!(!ok);
+        let (ok, _, err) = run_ps(
+            &mocked_standalone,
+            &[
+                ("ProgramFiles(x86)", &empty_pf.to_string_lossy()),
+                ("ProgramFiles", &empty_pf.to_string_lossy()),
+                ("LZSHADE_TEST_REG_JSON", &reg_file.to_string_lossy()),
+            ],
+        );
+        assert!(!ok);
+        assert!(
+            err.contains("no official standalone install found"),
+            "{err}"
+        );
 
         fs::remove_dir_all(&base).unwrap();
     }

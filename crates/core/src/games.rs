@@ -986,7 +986,10 @@ pub fn with_location(text: &str, os: Os, location: &Location) -> String {
                 Some(at) => {
                     let mut child_end = at + 1;
                     while child_end < end
-                        && (lines[child_end].trim().is_empty() || indent(lines[child_end]) > 2)
+                        && (lines[child_end].trim().is_empty()
+                            || indent(lines[child_end]) > 2
+                            || (indent(lines[child_end]) == 2
+                                && lines[child_end].trim_start().starts_with('-')))
                     {
                         child_end += 1;
                     }
@@ -1368,6 +1371,29 @@ windows:
             parse_on(Os::Windows, plain).unwrap().locate.steps[0].prefix,
             None
         );
+
+        // Multi-step lists: a prefix-only block applies to every step, a
+        // list replaces a single top-level entry, and an empty list fails.
+        let listed = "name: G\nexe: g.exe\nlocate:\n  - steam: 1\n  - steam: 2\n\
+                      linux:\n  locate: {prefix: /shared-pfx}\n";
+        let linux = parse_on(Os::Linux, listed).unwrap();
+        assert_eq!(linux.locate.steps.len(), 2);
+        assert!(
+            linux
+                .locate
+                .steps
+                .iter()
+                .all(|s| s.prefix.as_deref() == Some(Path::new("/shared-pfx")))
+        );
+
+        let replaced = "name: G\nexe: g.exe\nlocate: {steam: 1}\n\
+                        linux:\n  locate:\n    - steam: 2\n    - steam: 3\n";
+        let linux = parse_on(Os::Linux, replaced).unwrap();
+        assert_eq!(linux.locate.steam_ids().collect::<Vec<_>>(), [2, 3]);
+
+        let emptied = "name: G\nexe: g.exe\nlocate: {steam: 1}\nlinux:\n  locate: []\n";
+        let err = format!("{:#}", parse_on(Os::Linux, emptied).unwrap_err());
+        assert!(err.contains("at least one"), "{err}");
     }
 
     #[test]
@@ -1764,6 +1790,17 @@ hooks:
         let added = parse_on(Os::Linux, &with_location(&blocked, Os::Linux, &folder)).unwrap();
         assert_eq!(added.locate.single_steam(), None);
         assert_eq!(added.shell.unwrap(), ["bash", "-c"]);
+
+        // Same-indent sequence items under `locate:` in an OS block are
+        // replaced cleanly too.
+        let same_indent = "name: G\nexe: g.exe\nlinux:\n  locate:\n  - steam: 39210\n  - steam: 312060\n  shell: [bash, -c]\n";
+        let replaced = with_location(same_indent, Os::Linux, &folder);
+        let parsed = parse_on(Os::Linux, &replaced).unwrap();
+        assert_eq!(
+            parsed.locate.single_install_dir(),
+            Some(Path::new("/games/FINAL FANTASY XIV"))
+        );
+        assert_eq!(parsed.shell.unwrap(), ["bash", "-c"]);
     }
 
     #[test]
