@@ -81,17 +81,14 @@ pub struct GameMatch {
 
 impl GameMatch {
     pub fn matches(&self, game: &GameConfig) -> bool {
-        self.matches_parts(&game.id, game.exe_name(), game.locate.steam)
-    }
-
-    /// [`matches`](Self::matches) for a game known by its id, exe name and
-    /// Steam app id.
-    pub(crate) fn matches_parts(&self, id: &str, exe_name: &str, steam: Option<u32>) -> bool {
         self.exe
             .iter()
-            .any(|exe| exe.eq_ignore_ascii_case(exe_name))
-            || steam.is_some_and(|app_id| self.steam.contains(&app_id))
-            || self.id.iter().any(|wanted| wanted == id)
+            .any(|exe| exe.eq_ignore_ascii_case(game.exe_name()))
+            || game
+                .locate
+                .steam_ids()
+                .any(|app_id| self.steam.contains(&app_id))
+            || self.id.iter().any(|wanted| wanted == &game.id)
     }
 }
 
@@ -389,20 +386,14 @@ fn listed(all: Loaded, names: &[String]) -> Loaded {
 /// The packs that suit `game`, by name: the ones `lzshade game add` lists
 /// in a new game's file.
 pub fn suggested(game: &GameConfig) -> Result<Vec<String>> {
-    Ok(suggested_from(
-        &all()?.packs,
-        &game.id,
-        game.exe_name(),
-        game.locate.steam,
-    ))
+    Ok(suggested_from(&all()?.packs, game))
 }
 
-/// [`suggested`] among `packs`, for a game known by its id, exe name and
-/// Steam app id.
-fn suggested_from(packs: &[Pack], id: &str, exe_name: &str, steam: Option<u32>) -> Vec<String> {
+/// [`suggested`] among `packs`.
+fn suggested_from(packs: &[Pack], game: &GameConfig) -> Vec<String> {
     packs
         .iter()
-        .filter(|pack| pack.games.matches_parts(id, exe_name, steam))
+        .filter(|pack| pack.games.matches(game))
         .map(|pack| pack.name.clone())
         .collect()
 }
@@ -651,18 +642,18 @@ mod tests {
     fn gposingway_is_suggested_for_ffxiv_however_it_was_added() {
         let from_template = game(crate::games::template("ffxiv").unwrap());
         let from_steam = game("name: FF\nexe: game/FFXIV_DX11.exe\nlocate: {steam: 39210}\n");
+        let from_trial = game("name: FF\nexe: game/other.exe\nlocate: {steam: 312060}\n");
         let by_app_only = game("name: FF\nexe: game/other.exe\nlocate: {steam: 39210}\n");
         let by_hand =
             game("name: FF\nexe: game/ffxiv_dx11.exe\nlocate: {install_dir: /g, prefix: /p}\n");
-        let suggested = |config: &GameConfig| {
-            suggested_from(
-                &bundled(),
-                &config.id,
-                config.exe_name(),
-                config.locate.steam,
-            )
-        };
-        for config in [&from_template, &from_steam, &by_app_only, &by_hand] {
+        let suggested = |config: &GameConfig| suggested_from(&bundled(), config);
+        for config in [
+            &from_template,
+            &from_steam,
+            &from_trial,
+            &by_app_only,
+            &by_hand,
+        ] {
             assert_eq!(suggested(config), ["gposingway"], "{}", config.name);
         }
         let relink = game("name: Relink\nexe: relink.exe\nlocate: {steam: 881020}\n");
@@ -901,11 +892,10 @@ windows:
 
         // Now it's suggested for the game with that id, not FFXIV by its exe.
         let named_game = game("name: G\nexe: g.exe\nlocate: {steam: 1}\n");
-        assert_eq!(
-            suggested_from(&packs, &named_game.id, "g.exe", Some(1)),
-            ["gposingway"]
-        );
-        assert!(suggested_from(&packs, "ffxiv", "ffxiv_dx11.exe", Some(2)).is_empty());
+        assert_eq!(suggested_from(&packs, &named_game), ["gposingway"]);
+        let mut ffxiv = game("name: FF\nexe: game/ffxiv_dx11.exe\nlocate: {steam: 2}\n");
+        ffxiv.id = "ffxiv".into();
+        assert!(suggested_from(&packs, &ffxiv).is_empty());
     }
 
     #[test]

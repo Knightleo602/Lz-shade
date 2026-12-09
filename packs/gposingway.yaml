@@ -6,10 +6,10 @@
 # everywhere; the `linux:` and `windows:` blocks replace them on that system.
 
 # The games it suits: `lzshade game add` lists it for FFXIV, by its exe or
-# its Steam app id.
+# its Steam app ids (full game and Free Trial).
 games:
   exe: [ffxiv_dx11.exe]
-  steam: [39210]
+  steam: [39210, 312060]
 
 # The zip's two folders replace the game's; its ReShade.ini only goes in
 # when the game has none.
