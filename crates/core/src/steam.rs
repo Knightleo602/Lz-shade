@@ -68,9 +68,11 @@ pub fn installed_games() -> Vec<SteamGame> {
 
 /// The installed game with this app id.
 pub fn find(app_id: u32) -> Option<SteamGame> {
-    installed_games()
-        .into_iter()
-        .find(|game| game.app_id == app_id)
+    let manifest = format!("appmanifest_{app_id}.acf");
+    libraries().into_iter().find_map(|library| {
+        read_manifest(&library.join("steamapps").join(&manifest), &library)
+            .filter(|game| game.app_id == app_id)
+    })
 }
 
 /// Installed games whose app id is `query`, or whose name contains it

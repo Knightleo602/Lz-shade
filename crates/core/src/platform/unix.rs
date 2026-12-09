@@ -60,8 +60,8 @@ fn is_game_process(exe_name: &str, comm: &str, cmdline: &[u8]) -> bool {
     file_name.eq_ignore_ascii_case(exe_name.as_bytes())
 }
 
-/// The native install (reached through either of its usual paths) and the
-/// Flatpak.
+/// The native install (reached through either of its usual paths), the
+/// Flatpak and the Snap.
 pub fn steam_roots() -> Vec<PathBuf> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
@@ -72,6 +72,7 @@ pub fn steam_roots() -> Vec<PathBuf> {
         home.join(".steam/root"),
         home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
         home.join(".var/app/com.valvesoftware.Steam/data/Steam"),
+        home.join("snap/steam/common/.local/share/Steam"),
     ]
 }
 

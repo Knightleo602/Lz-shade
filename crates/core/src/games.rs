@@ -68,13 +68,19 @@ pub struct GameConfig {
     pub(crate) repos_in_os_block: bool,
 }
 
-/// How lzshade finds a game's install folder and Wine prefix. A file uses
-/// one of `steam`, `install_dir` and `script`. On Linux `prefix` goes with
-/// `install_dir`, and with the others it replaces the prefix they find; on
-/// Windows there's no prefix.
+/// How lzshade finds a game's install folder and Wine prefix: one entry, or
+/// a list tried in order until one finds the game.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Locate {
+    pub steps: Vec<LocateStep>,
+}
+
+/// One way to find a game: `steam`, `install_dir` or `script`. On Linux
+/// `prefix` goes with `install_dir`, and with the others it replaces the
+/// prefix they find; on Windows there's no prefix.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Locate {
+pub struct LocateStep {
     /// A Steam app id: the folder comes from Steam's library files, and on
     /// Linux the prefix is Proton's.
     pub steam: Option<u32>,
@@ -85,6 +91,44 @@ pub struct Locate {
     /// A shell script that prints `install_dir=<path>` and `prefix=<path>`
     /// lines, for launchers that keep these in their own config.
     pub script: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for Locate {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct LocateVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for LocateVisitor {
+            type Value = Locate;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a locate mapping or a list of locate mappings")
+            }
+
+            fn visit_map<A>(self, map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let step =
+                    LocateStep::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(Locate { steps: vec![step] })
+            }
+
+            fn visit_seq<A>(self, seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let steps = Vec::<LocateStep>::deserialize(
+                    serde::de::value::SeqAccessDeserializer::new(seq),
+                )?;
+                Ok(Locate { steps })
+            }
+        }
+
+        deserializer.deserialize_any(LocateVisitor)
+    }
 }
 
 /// Scripts a game's file can run, each in the game folder with the file's
@@ -386,18 +430,88 @@ impl RawConfig {
 impl Locate {
     /// `over` laid over these settings. A way of finding the game in `over`
     /// replaces all of these, `prefix` included, since a prefix belongs to
-    /// the way it goes with; otherwise `over` can only set the `prefix`.
-    fn overlaid(self, over: Locate) -> Locate {
-        if over.steam.is_some() || over.install_dir.is_some() || over.script.is_some() {
-            over
-        } else {
-            Locate {
-                prefix: over.prefix.or(self.prefix),
-                ..self
+    /// the way it goes with; otherwise a single `prefix`-only block sets
+    /// the `prefix` on each existing entry.
+    fn overlaid(mut self, over: Locate) -> Locate {
+        if let [step] = over.steps.as_slice()
+            && step.steam.is_none()
+            && step.install_dir.is_none()
+            && step.script.is_none()
+        {
+            if let Some(prefix) = &step.prefix {
+                for existing in &mut self.steps {
+                    existing.prefix = Some(prefix.clone());
+                }
             }
+            self
+        } else {
+            over
         }
     }
 
+    /// Checks that there is at least one entry and each is valid.
+    fn checked(self, os: Os) -> Result<Self> {
+        if self.steps.is_empty() {
+            bail!("`locate` needs at least one entry");
+        }
+        let steps = self
+            .steps
+            .into_iter()
+            .map(|step| step.checked(os))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Locate { steps })
+    }
+
+    /// Every Steam app id this game can be found through.
+    pub fn steam_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.steps.iter().filter_map(|step| step.steam)
+    }
+
+    /// Every fixed install folder this game can be found in.
+    pub fn install_dirs(&self) -> impl Iterator<Item = &Path> + '_ {
+        self.steps
+            .iter()
+            .filter_map(|step| step.install_dir.as_deref())
+    }
+
+    /// The Steam app id when Steam is the only way this game is located.
+    pub fn single_steam(&self) -> Option<u32> {
+        match self.steps.as_slice() {
+            [step] => step.steam,
+            _ => None,
+        }
+    }
+
+    /// The install folder when a fixed folder is the only way this game is
+    /// located.
+    pub fn single_install_dir(&self) -> Option<&Path> {
+        match self.steps.as_slice() {
+            [step] => step.install_dir.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// How the game is found, for messages.
+    pub fn describe(&self) -> String {
+        if let [step] = self.steps.as_slice() {
+            return step.describe();
+        }
+        let mut parts = Vec::new();
+        for step in &self.steps {
+            let label = if step.steam.is_some() {
+                "Steam".to_owned()
+            } else {
+                step.describe()
+            };
+            if !parts.contains(&label) {
+                parts.push(label);
+            }
+        }
+        parts.join(", ")
+    }
+}
+
+impl LocateStep {
     /// Checks that it uses exactly one way, and expands `~` in its paths.
     fn checked(self, os: Os) -> Result<Self> {
         let ways = [
@@ -415,7 +529,7 @@ impl Locate {
         if os == Os::Linux && self.install_dir.is_some() && self.prefix.is_none() {
             bail!("`locate` has an `install_dir` but no `prefix`");
         }
-        Ok(Locate {
+        Ok(LocateStep {
             install_dir: self.install_dir.map(|dir| expand_home(&dir)),
             // Games on Windows don't run in a Wine prefix.
             prefix: self
@@ -426,8 +540,8 @@ impl Locate {
         })
     }
 
-    /// How the game is found, for messages.
-    pub fn describe(&self) -> String {
+    /// How this entry finds the game, for messages.
+    fn describe(&self) -> String {
         if let Some(app_id) = self.steam {
             format!("Steam app {app_id}")
         } else if let Some(dir) = &self.install_dir {
@@ -872,7 +986,10 @@ pub fn with_location(text: &str, os: Os, location: &Location) -> String {
                 Some(at) => {
                     let mut child_end = at + 1;
                     while child_end < end
-                        && (lines[child_end].trim().is_empty() || indent(lines[child_end]) > 2)
+                        && (lines[child_end].trim().is_empty()
+                            || indent(lines[child_end]) > 2
+                            || (indent(lines[child_end]) == 2
+                                && lines[child_end].trim_start().starts_with('-')))
                     {
                         child_end += 1;
                     }
@@ -1191,8 +1308,11 @@ windows:
         let linux = parse_on(Os::Linux, PER_SYSTEM).unwrap();
         assert_eq!(linux.exe, Path::new("bin/g.exe"));
         // The way stays Steam; the block only adds a prefix.
-        assert_eq!(linux.locate.steam, Some(1));
-        assert_eq!(linux.locate.prefix.as_deref(), Some(Path::new("/pfx")));
+        assert_eq!(linux.locate.single_steam(), Some(1));
+        assert_eq!(
+            linux.locate.steps[0].prefix.as_deref(),
+            Some(Path::new("/pfx"))
+        );
         assert_eq!(linux.repos.len(), 1);
         assert!(!linux.repos_in_os_block);
         // Maps merge key by key.
@@ -1216,9 +1336,9 @@ windows:
         let windows = parse_on(Os::Windows, PER_SYSTEM).unwrap();
         assert_eq!(windows.exe, Path::new("bin/g-win.exe"));
         // A different way replaces Steam rather than adding a second one.
-        assert_eq!(windows.locate.steam, None);
+        assert_eq!(windows.locate.single_steam(), None);
         assert_eq!(
-            windows.locate.install_dir.as_deref(),
+            windows.locate.single_install_dir(),
             Some(Path::new("C:/Games/g"))
         );
         assert!(windows.repos.is_empty());
@@ -1237,17 +1357,43 @@ windows:
                     linux:\n  locate: {prefix: /other-pfx}\n";
         // A block's own way brings no prefix from the top.
         let windows = parse_on(Os::Windows, text).unwrap();
-        assert_eq!(windows.locate.prefix, None);
+        assert_eq!(windows.locate.steps[0].prefix, None);
         // A block with only a prefix keeps the top's way.
         let linux = parse_on(Os::Linux, text).unwrap();
-        assert_eq!(linux.locate.install_dir.as_deref(), Some(Path::new("/g")));
+        assert_eq!(linux.locate.single_install_dir(), Some(Path::new("/g")));
         assert_eq!(
-            linux.locate.prefix.as_deref(),
+            linux.locate.steps[0].prefix.as_deref(),
             Some(Path::new("/other-pfx"))
         );
         // Windows never uses a prefix, even one set at the top.
         let plain = "name: G\nexe: g.exe\nlocate: {install_dir: /g, prefix: /pfx}\n";
-        assert_eq!(parse_on(Os::Windows, plain).unwrap().locate.prefix, None);
+        assert_eq!(
+            parse_on(Os::Windows, plain).unwrap().locate.steps[0].prefix,
+            None
+        );
+
+        // Multi-step lists: a prefix-only block applies to every step, a
+        // list replaces a single top-level entry, and an empty list fails.
+        let listed = "name: G\nexe: g.exe\nlocate:\n  - steam: 1\n  - steam: 2\n\
+                      linux:\n  locate: {prefix: /shared-pfx}\n";
+        let linux = parse_on(Os::Linux, listed).unwrap();
+        assert_eq!(linux.locate.steps.len(), 2);
+        assert!(
+            linux
+                .locate
+                .steps
+                .iter()
+                .all(|s| s.prefix.as_deref() == Some(Path::new("/shared-pfx")))
+        );
+
+        let replaced = "name: G\nexe: g.exe\nlocate: {steam: 1}\n\
+                        linux:\n  locate:\n    - steam: 2\n    - steam: 3\n";
+        let linux = parse_on(Os::Linux, replaced).unwrap();
+        assert_eq!(linux.locate.steam_ids().collect::<Vec<_>>(), [2, 3]);
+
+        let emptied = "name: G\nexe: g.exe\nlocate: {steam: 1}\nlinux:\n  locate: []\n";
+        let err = format!("{:#}", parse_on(Os::Linux, emptied).unwrap_err());
+        assert!(err.contains("at least one"), "{err}");
     }
 
     #[test]
@@ -1417,16 +1563,41 @@ windows:
         );
         assert_eq!(ffxiv.packs, ["gposingway"]);
         assert!(ffxiv.d3dcompiler);
-        assert!(ffxiv.locate.script.is_some());
+        assert_eq!(
+            ffxiv.locate.steam_ids().collect::<Vec<_>>(),
+            [39210, 312060]
+        );
+        assert_eq!(ffxiv.locate.single_steam(), None);
+        assert_eq!(ffxiv.locate.describe(), "script, Steam");
         assert!(ffxiv.repos.is_empty());
 
-        // One file for both systems, each with its own locate script.
+        // One file for both systems, each with XIVLauncher, Steam, and
+        // standalone fallback steps.
         let text = template("ffxiv").unwrap();
         let linux = parse_on(Os::Linux, text).unwrap();
         let windows = parse_on(Os::Windows, text).unwrap();
-        let script = |config: &GameConfig| config.locate.script.clone().unwrap();
-        assert!(script(&linux).contains("launcher.ini"));
-        assert!(script(&windows).contains("launcherConfigV3.json"));
+        assert_eq!(linux.locate.steps.len(), 4);
+        assert_eq!(windows.locate.steps.len(), 4);
+        assert!(
+            linux.locate.steps[0]
+                .script
+                .as_deref()
+                .unwrap()
+                .contains("launcher.ini")
+        );
+        assert_eq!(linux.locate.steps[1].steam, Some(39210));
+        assert_eq!(linux.locate.steps[2].steam, Some(312060));
+        assert!(linux.locate.steps[3].script.is_some());
+        assert!(
+            windows.locate.steps[0]
+                .script
+                .as_deref()
+                .unwrap()
+                .contains("launcherConfigV3.json")
+        );
+        assert_eq!(windows.locate.steps[1].steam, Some(39210));
+        assert_eq!(windows.locate.steps[2].steam, Some(312060));
+        assert!(windows.locate.steps[3].script.is_some());
         assert_eq!(linux.exe, windows.exe);
     }
 
@@ -1460,7 +1631,7 @@ hooks:
         assert_eq!(config.name, "Some Game");
         assert_eq!(config.exe_name(), "Game.exe");
         assert_eq!(
-            config.locate.install_dir.as_deref(),
+            config.locate.single_install_dir(),
             Some(home.join("Games/some-game").as_path())
         );
         assert!(!config.d3dcompiler);
@@ -1489,7 +1660,10 @@ hooks:
         let base = "name: G\nexe: g.exe\n";
         for (extra, why) in [
             ("locate: {}\n", "one of"),
+            ("locate: []\n", "at least one"),
             ("locate: {steam: 1, script: x}\n", "only one"),
+            ("locate: {stam: 1}\n", "stam"),
+            ("locate: [{stam: 1}]\n", "stam"),
             ("locate: {steam: 1}\ngposingwya: true\n", "gposingwya"),
             ("locate: {steam: 1}\nhooks: {on_start: x}\n", "on_start"),
             ("locate: {steam: 1}\nrepos: [gitlab.com/a/b]\n", "GitHub"),
@@ -1577,32 +1751,36 @@ hooks:
         let text = with_location(ffxiv, Os::Linux, &folder);
         let linux = parse_on(Os::Linux, &text).unwrap();
         assert_eq!(
-            linux.locate.install_dir.as_deref(),
+            linux.locate.single_install_dir(),
             Some(Path::new("/games/FINAL FANTASY XIV"))
         );
         assert_eq!(
-            linux.locate.prefix.as_deref(),
+            linux.locate.steps[0].prefix.as_deref(),
             Some(Path::new("/games/pfx"))
         );
-        assert_eq!(linux.locate.script, None);
+        assert_eq!(linux.locate.steps[0].script, None);
         assert_eq!(linux.packs, ["gposingway"]);
-        // The old locate's comment went with it; Windows keeps its script.
-        assert!(!text.contains("XIVLauncher.Core keeps"), "{text}");
+        // The old locate's comment went with it; Windows keeps its locate steps.
+        assert!(!text.contains("non-Steam Proton prefix"), "{text}");
         let windows = parse_on(Os::Windows, &text).unwrap();
         assert!(
-            windows
-                .locate
+            windows.locate.steps[0]
                 .script
+                .as_deref()
                 .unwrap()
                 .contains("launcherConfigV3.json")
         );
 
         let steam = with_location(ffxiv, Os::Windows, &Location::Steam(39210));
         assert_eq!(
-            parse_on(Os::Windows, &steam).unwrap().locate.steam,
+            parse_on(Os::Windows, &steam).unwrap().locate.single_steam(),
             Some(39210)
         );
-        assert!(parse_on(Os::Linux, &steam).unwrap().locate.script.is_some());
+        assert!(
+            parse_on(Os::Linux, &steam).unwrap().locate.steps[0]
+                .script
+                .is_some()
+        );
 
         // A file without the system's block, or with one but no locate.
         let plain = "name: G\nexe: g.exe\nlocate: {steam: 1}\n";
@@ -1610,8 +1788,19 @@ hooks:
         assert!(added.ends_with("\nlinux:\n  # Where the game is on this system (`lzshade game add --game-path`).\n  locate:\n    install_dir: \"/games/FINAL FANTASY XIV\"\n    prefix: \"/games/pfx\"\n"), "{added}");
         let blocked = format!("{plain}linux:\n  shell: [bash, -c]\n");
         let added = parse_on(Os::Linux, &with_location(&blocked, Os::Linux, &folder)).unwrap();
-        assert_eq!(added.locate.steam, None);
+        assert_eq!(added.locate.single_steam(), None);
         assert_eq!(added.shell.unwrap(), ["bash", "-c"]);
+
+        // Same-indent sequence items under `locate:` in an OS block are
+        // replaced cleanly too.
+        let same_indent = "name: G\nexe: g.exe\nlinux:\n  locate:\n  - steam: 39210\n  - steam: 312060\n  shell: [bash, -c]\n";
+        let replaced = with_location(same_indent, Os::Linux, &folder);
+        let parsed = parse_on(Os::Linux, &replaced).unwrap();
+        assert_eq!(
+            parsed.locate.single_install_dir(),
+            Some(Path::new("/games/FINAL FANTASY XIV"))
+        );
+        assert_eq!(parsed.shell.unwrap(), ["bash", "-c"]);
     }
 
     #[test]
@@ -1623,7 +1812,7 @@ hooks:
         let text = new_file("G", Path::new("bin/g.exe"), &folder, &[], &[], None, None);
         let here = parse_on(Os::CURRENT, &text).unwrap();
         assert_eq!(
-            here.locate.install_dir.as_deref(),
+            here.locate.single_install_dir(),
             Some(Path::new("/games/g"))
         );
         let elsewhere = match Os::CURRENT {
@@ -1672,7 +1861,7 @@ hooks:
         );
         let config = parse(&text).unwrap();
         assert_eq!(config.name, "Granblue Fantasy: Relink");
-        assert_eq!(config.locate.steam, Some(881020));
+        assert_eq!(config.locate.single_steam(), Some(881020));
         assert_eq!(config.packs, ["some-pack"]);
         assert_eq!(config.repos, standard_repos());
         assert!(text.contains("# hooks:"));

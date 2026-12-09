@@ -219,8 +219,15 @@ fn stderr_note(output: &Output) -> String {
 }
 
 /// Runs a `locate` script and returns its output, failing with what it
-/// printed to stderr if it fails.
-pub fn run_locate(script: &str, shell_command: &[String], file: &Path) -> Result<Output> {
+/// printed to stderr if it fails. When `single` is false (one entry in a
+/// multi-step `locate:` list), a plain `exit 1` with a message on stderr
+/// surfaces just that message so the combined list stays readable.
+pub fn run_locate(
+    script: &str,
+    shell_command: &[String],
+    file: &Path,
+    single: bool,
+) -> Result<Output> {
     let mut command = shell(shell_command, script, "locate")?;
     command.stdin(Stdio::null());
     let output = output_within(command, QUERY_TIMEOUT)
@@ -233,9 +240,21 @@ pub fn run_locate(script: &str, shell_command: &[String], file: &Path) -> Result
             )
         })?;
     if !output.status.success() {
+        if single {
+            bail!(
+                "the locate script in {} failed ({}){}",
+                file.display(),
+                output.status,
+                stderr_note(&output)
+            );
+        }
+        let why = String::from_utf8_lossy(&output.stderr);
+        let why = why.trim();
+        if output.status.code() == Some(1) && !why.is_empty() {
+            bail!("{why}");
+        }
         bail!(
-            "the locate script in {} failed ({}){}",
-            file.display(),
+            "locate script failed ({}){}",
             output.status,
             stderr_note(&output)
         );

@@ -37,38 +37,172 @@ repos: []
 #                       # or PowerShell (Windows)
 
 linux:
-  # XIVLauncher.Core keeps the game folder and the Wine prefix in its
-  # launcher.ini, whether it runs natively, as a Flatpak or through Steam
-  # with XLM. The script prints them for lzshade.
+  # Tried in order until one finds the game: XIVLauncher.Core (native, Flatpak,
+  # or Steam Flatpak with XLM), Steam (full game or Free Trial, with Proton's
+  # prefix), then the official standalone installer under Lutris, Bottles,
+  # Heroic, Wine, or a non-Steam Proton prefix.
   locate:
-    script: |
-      for dir in "$HOME/.xlcore" "$HOME/.var/app/dev.goats.xivlauncher/data/xlcore"; do
-        [ -f "$dir/launcher.ini" ] || continue
-        game_path=$(tr -d '\r' < "$dir/launcher.ini" |
-          sed -n 's/^[[:space:]]*GamePath[[:space:]]*=[[:space:]]*//p' | sed 's/[[:space:]]*$//')
-        echo "install_dir=${game_path:-$dir/ffxiv}"
-        echo "prefix=$dir/wineprefix"
-        exit 0
-      done
-      echo "no XIVLauncher.Core config in ~/.xlcore or its Flatpak folder" >&2
-      exit 1
+    - script: |
+        fallback_dir=
+        fallback_pfx=
+        for dir in \
+            "$HOME/.xlcore" \
+            "$HOME/.var/app/dev.goats.xivlauncher/data/xlcore" \
+            "$HOME/.var/app/com.valvesoftware.Steam/.xlcore" \
+            "$HOME/snap/steam/common/.xlcore"; do
+          [ -f "$dir/launcher.ini" ] || continue
+          game_path=$(tr -d '\r' < "$dir/launcher.ini" |
+            sed -n 's/^[[:space:]]*GamePath[[:space:]]*=[[:space:]]*//p' | sed 's/[[:space:]]*$//' | head -n 1)
+          install_dir=${game_path:-$dir/ffxiv}
+          if [ -f "$install_dir/game/ffxiv_dx11.exe" ]; then
+            printf 'install_dir=%s\nprefix=%s\n' "$install_dir" "$dir/wineprefix"
+            exit 0
+          fi
+          if [ -z "$fallback_dir" ]; then
+            fallback_dir=$install_dir
+            fallback_pfx=$dir/wineprefix
+          fi
+        done
+        if [ -n "$fallback_dir" ]; then
+          printf 'install_dir=%s\nprefix=%s\n' "$fallback_dir" "$fallback_pfx"
+          exit 0
+        fi
+        echo "no XIVLauncher.Core config" >&2
+        exit 1
+    - steam: 39210
+    - steam: 312060
+    - script: |
+        check_prefix() {
+          cpfx=${1%/}
+          [ -d "$cpfx/drive_c" ] || return 1
+          for sub in \
+              "drive_c/Program Files (x86)/SquareEnix/FINAL FANTASY XIV - A Realm Reborn" \
+              "drive_c/Program Files/SquareEnix/FINAL FANTASY XIV - A Realm Reborn"; do
+            if [ -f "$cpfx/$sub/game/ffxiv_dx11.exe" ]; then
+              printf 'install_dir=%s\nprefix=%s\n' "$cpfx/$sub" "$cpfx"
+              exit 0
+            fi
+          done
+          return 1
+        }
+
+        for cfg in \
+            "$HOME/.config/lutris/games/"*.yml \
+            "$HOME/.var/app/net.lutris.Lutris/config/lutris/games/"*.yml; do
+          [ -f "$cfg" ] || continue
+          grep -qi 'ffxiv' "$cfg" || continue
+          block=$(tr -d '\r' < "$cfg" | sed -n '/^game:/,/^[^[:space:]#]/p')
+          pfx=$(printf '%s\n' "$block" |
+            sed -n 's/^[[:space:]][[:space:]]*prefix:[[:space:]]*//p' |
+            sed "s/[[:space:]]*$//; s/^['\"]//; s/['\"]$//" | head -n 1)
+          exe=$(printf '%s\n' "$block" |
+            sed -n 's/^[[:space:]][[:space:]]*exe:[[:space:]]*//p' |
+            sed "s/[[:space:]]*$//; s/^['\"]//; s/['\"]$//" | head -n 1)
+          case "$pfx" in
+            '~/'*) pfx="$HOME${pfx#?}" ;;
+          esac
+          pfx=${pfx%/}
+          if [ -n "$pfx" ] && [ -n "$exe" ]; then
+            case "$exe" in
+              /*) ;;
+              '~/'*) exe="$HOME${exe#?}" ;;
+              *) exe="$pfx/$exe" ;;
+            esac
+            parent=$(dirname "$exe")
+            case "$(basename "$parent")" in
+              [Bb][Oo][Oo][Tt]|[Gg][Aa][Mm][Ee]) dir=$(dirname "$parent") ;;
+              *) dir=$parent ;;
+            esac
+            if [ -f "$dir/game/ffxiv_dx11.exe" ]; then
+              printf 'install_dir=%s\nprefix=%s\n' "$dir" "$pfx"
+              exit 0
+            fi
+          fi
+          [ -n "$pfx" ] && check_prefix "$pfx"
+        done
+
+        [ -n "${WINEPREFIX:-}" ] && check_prefix "$WINEPREFIX"
+        check_prefix "$HOME/.wine"
+        for pfx in \
+            "$HOME/Games/"* \
+            "$HOME/.local/share/bottles/bottles/"* \
+            "$HOME/.var/app/com.usebottles.bottles/data/bottles/bottles/"* \
+            "$HOME/Games/Heroic/Prefixes/"* \
+            "$HOME/Games/Heroic/Prefixes/"*/pfx \
+            "$HOME/Games/Heroic/Prefixes/default/"* \
+            "$HOME/Games/Heroic/Prefixes/default/"*/pfx \
+            "$HOME/.local/share/Steam/steamapps/compatdata/"*/pfx \
+            "$HOME/.steam/steam/steamapps/compatdata/"*/pfx \
+            "$HOME/.steam/root/steamapps/compatdata/"*/pfx \
+            "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/compatdata/"*/pfx \
+            "$HOME/.var/app/com.valvesoftware.Steam/data/Steam/steamapps/compatdata/"*/pfx \
+            "$HOME/snap/steam/common/.local/share/Steam/steamapps/compatdata/"*/pfx; do
+          check_prefix "$pfx"
+        done
+
+        echo "no standalone install in Wine, Lutris, Bottles, Heroic or Proton prefixes" >&2
+        exit 1
 
 windows:
-  # XIVLauncher's game folder if it has one, else where the official
-  # installer and Steam put the game. The script is PowerShell and prints
-  # the folder for lzshade; if the game is somewhere else, replace `script`
-  # with `install_dir: <the folder holding "game" and "boot">`.
+  # Tried in order until one finds the game: XIVLauncher, Steam (full game or
+  # Free Trial, across all Steam libraries), then the official standalone
+  # installer (registry or default Program Files folders). If the game is
+  # somewhere else, replace the list under `locate:` with
+  # `install_dir: <the folder holding "game" and "boot">`.
   locate:
-    script: |
-      $config = Join-Path $env:APPDATA 'XIVLauncher\launcherConfigV3.json'
-      if (Test-Path $config) {
-        $path = (Get-Content -Raw $config | ConvertFrom-Json).GamePath
-        if ($path) { "install_dir=$path"; exit 0 }
-      }
-      foreach ($dir in @(
-          (Join-Path ${env:ProgramFiles(x86)} 'SquareEnix\FINAL FANTASY XIV - A Realm Reborn'),
-          (Join-Path ${env:ProgramFiles(x86)} 'Steam\steamapps\common\FINAL FANTASY XIV Online'))) {
-        if (Test-Path (Join-Path $dir 'game\ffxiv_dx11.exe')) { "install_dir=$dir"; exit 0 }
-      }
-      [Console]::Error.WriteLine('FFXIV not found; set locate: install_dir in this file')
-      exit 1
+    - script: |
+        [Console]::OutputEncoding = [Text.Encoding]::UTF8
+        $config = Join-Path $env:APPDATA 'XIVLauncher\launcherConfigV3.json'
+        if (Test-Path -LiteralPath $config -PathType Leaf) {
+          $path = (Get-Content -Raw -LiteralPath $config -Encoding UTF8 | ConvertFrom-Json).GamePath
+          if ($path) { "install_dir=$path"; exit 0 }
+        }
+        [Console]::Error.WriteLine('no XIVLauncher config')
+        exit 1
+    - steam: 39210
+    - steam: 312060
+    - script: |
+        [Console]::OutputEncoding = [Text.Encoding]::UTF8
+        $candidates = @()
+        $roots = @(
+          'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+          'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+          'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+        )
+        foreach ($entry in (Get-ItemProperty $roots -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -like 'FINAL FANTASY XIV*' })) {
+          $loc = if ($entry.InstallLocation) { "$($entry.InstallLocation)".Trim(' "') }
+          if ($loc) {
+            $candidates += $loc
+            $sub = Join-Path $loc 'FINAL FANTASY XIV - A Realm Reborn' -ErrorAction SilentlyContinue
+            if ($sub) { $candidates += $sub }
+          }
+          if ($entry.DisplayIcon) {
+            try {
+              $icon = ("$($entry.DisplayIcon)" -replace ',\s*-?\d+\s*$', '').Trim(' "')
+              $parent = if ($icon) { [IO.Path]::GetDirectoryName($icon) }
+              if ($parent) {
+                $candidates += $parent
+                $grandparent = [IO.Path]::GetDirectoryName($parent)
+                if ($grandparent) { $candidates += $grandparent }
+              }
+            } catch {}
+          }
+        }
+        foreach ($base in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+          if ($base) {
+            $candidates += (Join-Path $base 'SquareEnix\FINAL FANTASY XIV - A Realm Reborn')
+          }
+        }
+        foreach ($dir in $candidates) {
+          if (-not $dir) { continue }
+          $dir = $dir.Trim(' "')
+          if ($dir -notmatch '^[A-Za-z]:\\$') { $dir = $dir.TrimEnd('\', '/') }
+          $exe = if ($dir) { Join-Path $dir 'game\ffxiv_dx11.exe' -ErrorAction SilentlyContinue }
+          if ($exe -and (Test-Path -LiteralPath $exe -PathType Leaf -ErrorAction SilentlyContinue)) {
+            "install_dir=$dir"
+            exit 0
+          }
+        }
+        [Console]::Error.WriteLine('no official standalone install found')
+        exit 1

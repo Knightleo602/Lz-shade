@@ -118,8 +118,8 @@ files, and good examples to copy from when writing your own.
 
 | File | For | What it does |
 |---|---|---|
-| [`games/ffxiv.yaml`](games/ffxiv.yaml) | Final Fantasy XIV | Finds the game through XIVLauncher's settings (on Linux, XIVLauncher.Core native, Flatpak, or through Steam with XLM), or on Windows the usual install folders; gets the gposingway pack |
-| [`packs/gposingway.yaml`](packs/gposingway.yaml) | [gposingway](https://github.com/gposingway/gposingway) | Installs and updates gposingway's shaders and presets from its releases; suggested for games whose exe is `ffxiv_dx11.exe` or Steam app 39210 |
+| [`games/ffxiv.yaml`](games/ffxiv.yaml) | Final Fantasy XIV | Tries XIVLauncher (on Linux, XIVLauncher.Core native, Flatpak, or Steam Flatpak with XLM), then Steam (full game `39210` or Free Trial `312060`, across all Steam libraries), then the official standalone installer (Lutris, Bottles, Heroic, Wine, or non-Steam Proton prefixes on Linux; Uninstall registry or Program Files on Windows); gets the gposingway pack |
+| [`packs/gposingway.yaml`](packs/gposingway.yaml) | [gposingway](https://github.com/gposingway/gposingway) | Installs and updates gposingway's shaders and presets from its releases; suggested for games whose exe is `ffxiv_dx11.exe` or Steam app 39210 / 312060 |
 
 `game add` copies a game file into your games folder, so you edit the copy.
 A pack file of your own with a built-in pack's name replaces that pack.
@@ -132,7 +132,7 @@ exe: Binaries/Win64/SomeGame.exe  # relative to the install folder; ReShade goes
 api: dxgi                         # dxgi (Direct3D 10-12), d3d9, opengl, vulkan
 bits: 64                          # 32 or 64 (defaults: see Graphics APIs)
 
-locate:                           # exactly one of steam, install_dir, script
+locate:                           # one of steam, install_dir, script, or a YAML list tried in order
   steam: 123456                   # Steam library, with Proton's prefix
   # install_dir: ~/Games/some-game  (needs prefix on Linux)
   # script: |                       must print install_dir=... and prefix=...

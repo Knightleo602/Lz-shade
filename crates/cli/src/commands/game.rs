@@ -144,9 +144,9 @@ fn add(
             let text = games::with_location(text, Os::CURRENT, &found.location);
             let placed = GameConfig::parse(&id, &games::file_path(&id)?, &text)?;
             let expected = match &found.location {
-                Location::Steam(app_id) => placed.locate.steam == Some(*app_id),
+                Location::Steam(app_id) => placed.locate.single_steam() == Some(*app_id),
                 Location::Folder { install_dir, .. } => {
-                    placed.locate.install_dir.as_deref() == Some(install_dir.as_path())
+                    placed.locate.single_install_dir() == Some(install_dir.as_path())
                 }
             };
             if !expected {
@@ -269,9 +269,8 @@ fn in_folder(
     if let Some(other) = games.games.values().find(|config| {
         config
             .locate
-            .install_dir
-            .as_deref()
-            .is_some_and(|dir| fsutil::same_path(dir, &install_dir))
+            .install_dirs()
+            .any(|dir| fsutil::same_path(dir, &install_dir))
     }) {
         bail!("{} is already added as {}", install_dir.display(), other.id);
     }
@@ -305,7 +304,7 @@ fn on_steam(
     if let Some(other) = games
         .games
         .values()
-        .find(|config| config.locate.steam == Some(game.app_id))
+        .find(|config| config.locate.single_steam() == Some(game.app_id))
     {
         bail!("{} is already added as {}", game.name, other.id);
     }
