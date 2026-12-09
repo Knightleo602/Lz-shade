@@ -893,16 +893,23 @@ function Get-ItemProperty {
         assert!(ok, "{err}");
         assert_eq!(dir.as_deref(), Some(reg_game.as_path()));
 
-        // 3. DisplayIcon with comma in parent folder and trailing ,0 icon index.
+        // 3. DisplayIcon with comma in parent folder and trailing ,0 icon index
+        //    (after a malformed entry that must not break discovery).
         let comma_game = base.join("MMO, RPG\\FFXIV");
         make_exe(&comma_game);
         let reg_file = base.join("reg-icon.json");
         fs::write(
             &reg_file,
-            serde_json::json!([{
-                "DisplayName": "FINAL FANTASY XIV - A Realm Reborn",
-                "DisplayIcon": format!("\"{}\\boot\\ffxivboot.exe\",0", comma_game.display()),
-            }])
+            serde_json::json!([
+                {
+                    "DisplayName": "FINAL FANTASY XIV Broken",
+                    "DisplayIcon": "bad|path\\ffxivboot.exe,0",
+                },
+                {
+                    "DisplayName": "FINAL FANTASY XIV - A Realm Reborn",
+                    "DisplayIcon": format!("\"{}\\boot\\ffxivboot.exe\",0", comma_game.display()),
+                }
+            ])
             .to_string(),
         )
         .unwrap();

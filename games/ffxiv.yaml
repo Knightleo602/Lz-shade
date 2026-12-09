@@ -178,13 +178,15 @@ windows:
             if ($sub) { $candidates += $sub }
           }
           if ($entry.DisplayIcon) {
-            $icon = ("$($entry.DisplayIcon)" -replace ',\s*-?\d+\s*$', '').Trim(' "')
-            $parent = if ($icon) { Split-Path -LiteralPath $icon -Parent -ErrorAction SilentlyContinue }
-            if ($parent) {
-              $candidates += $parent
-              $grandparent = Split-Path -LiteralPath $parent -Parent -ErrorAction SilentlyContinue
-              if ($grandparent) { $candidates += $grandparent }
-            }
+            try {
+              $icon = ("$($entry.DisplayIcon)" -replace ',\s*-?\d+\s*$', '').Trim(' "')
+              $parent = if ($icon) { [IO.Path]::GetDirectoryName($icon) }
+              if ($parent) {
+                $candidates += $parent
+                $grandparent = [IO.Path]::GetDirectoryName($parent)
+                if ($grandparent) { $candidates += $grandparent }
+              }
+            } catch {}
           }
         }
         foreach ($base in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
